@@ -45,7 +45,7 @@ function DatasetLabel({ text }: { text: string }) {
 
 export function useDisableDifferenceEmbeddingDataset(
   name: string,
-  ownerTenantId?: string,
+  accessUserId?: string,
 ) {
   const form = useFormContext();
   const datasetId = useWatch({ name, control: form.control });
@@ -60,7 +60,8 @@ export function useDisableDifferenceEmbeddingDataset(
     false,
     debouncedSearchString,
     undefined,
-    ownerTenantId,
+    undefined,
+    accessUserId,
   );
   const selectedDatasetIds = useMemo(
     () => (Array.isArray(datasetId) ? datasetId : []),
@@ -73,7 +74,7 @@ export function useDisableDifferenceEmbeddingDataset(
   // comes back missing and its badge falls back to the raw id.
   const { data: selectedDatasets } = useFetchDatasetsByIds(
     selectedDatasetIds,
-    ownerTenantId,
+    accessUserId,
   );
 
   const datasetList = useMemo(() => {
@@ -149,13 +150,15 @@ export function useDisableDifferenceEmbeddingDataset(
 export function KnowledgeBaseFormField({
   showVariable = false,
   name = 'dataset_ids',
+  label,
   required = false,
-  ownerTenantId,
+  accessUserId,
 }: {
   showVariable?: boolean;
   name?: string;
+  label?: ReactNode;
   required?: boolean;
-  ownerTenantId?: string;
+  accessUserId?: string;
 }) {
   const { t } = useTranslation();
 
@@ -166,7 +169,7 @@ export function KnowledgeBaseFormField({
     searchString,
     handleScroll,
     hasNextPage,
-  } = useDisableDifferenceEmbeddingDataset(name, ownerTenantId);
+  } = useDisableDifferenceEmbeddingDataset(name, accessUserId);
 
   const nextOptions = buildQueryVariableOptionsByShowVariable(showVariable)();
 
@@ -215,13 +218,14 @@ export function KnowledgeBaseFormField({
       name={name}
       tooltip={t('chat.knowledgeBasesTip')}
       required={required}
-      label={t('chat.knowledgeBases')}
+      label={label ?? t('chat.knowledgeBases')}
     >
       {(field) => (
         <MultiSelect
           data-testid="chat-datasets-combobox"
           options={options}
           onValueChange={field.onChange}
+          disabled={field.disabled}
           placeholder={t('chat.knowledgeBasesPlaceholder')}
           variant="inverted"
           maxCount={100}

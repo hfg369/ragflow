@@ -3,13 +3,13 @@ package pdf
 import (
 	"context"
 	"image"
-	"runtime"
 	"sync"
 
 	"go.uber.org/zap"
 
 	"ragflow/internal/common"
 	pdf "ragflow/internal/deepdoc/parser/pdf/type"
+	doctype "ragflow/internal/deepdoc/parser/type"
 	"ragflow/internal/utility"
 )
 
@@ -22,11 +22,13 @@ import (
 // Runs in flight at once — one number to bound.
 //
 // That number is the process inference budget. It is (a) registered with the
-// native gate every inference call passes through (native.SetInferenceLimit,
-// called by the server's backend wiring) and (b) used to size the page worker
-// pool. It is configurable: the server resolves it once at start from
+// shared doctype gate that every inference wrapper passes through
+// (doctype.SetInferenceLimit, called by the server's backend wiring) and (b)
+// used to size the page worker pool. Sitting in doctype rather than the cgo-only
+// native package lets the same budget cover both in-process sessions and remote
+// inference clients. It is configurable: the server resolves it once at start from
 // CLI > env (RAGFLOW_DEEPDOC_INFERENCE_CONCURRENCY) > config
-// (deepdoc.inference_concurrency) > default 4, then injects it with
+// (ingestor.inference_concurrency) > default 1, then injects it with
 // SetDeepDocConcurrency. Callers read it via DeepDocConcurrency(); they never
 // have to reason about the precedence themselves.
 //
@@ -41,7 +43,9 @@ import (
 // set once at server start via SetDeepDocConcurrency. It is the maximum number
 // of Runs in flight; each Run is single-threaded (intraOpThreads = 1 in the
 // native package), so it is also the number of cores inference may occupy.
-var deepDocInferenceConcurrency = 4
+// The default (1) is the conservative floor; the server overrides it from
+// CLI/env/config at boot via SetDeepDocConcurrency.
+var deepDocInferenceConcurrency = 1
 
 // SetDeepDocConcurrency sets the process inference budget. It is called exactly
 // once at server boot after CLI/env/config resolution. Non-positive values are
@@ -55,6 +59,45 @@ func SetDeepDocConcurrency(n int) {
 // is also the number of threads inference occupies.
 func DeepDocConcurrency() int {
 	return deepDocInferenceConcurrency
+}
+
+// ── Process-wide page concurrency (N) ──────────────────────────────────────
+//
+// PageConcurrency (N) is the total number of PDF pages parsed concurrently
+// across the whole process. It is the size of the shared page
+// worker pool (see parserPageWorkerPool) and is resolved once at server start
+// via SetPageConcurrency from CLI > env > config (ingestor.page_concurrency) >
+// default(2). It is deliberately independent of the process inference budget
+// (DeepDocConcurrency): a page worker that is not currently holding an
+// inference slot only queues a rendered bitmap while it waits, so N governs
+// page-level scheduling and memory, not inference throughput. The CLI/env/config
+// resolver in cmd validates N against [MinPageConcurrency, MaxPageConcurrency]
+// and fails fast on out-of-range values; the setter below clamps defensively so
+// an already-validated value is never distorted by a stray caller.
+const (
+	minPageConcurrency = 1
+	maxPageConcurrency = 16
+)
+
+var pageConcurrency = 2
+
+// SetPageConcurrency sets the per-document page parallelism (N). It is called
+// exactly once at server boot after CLI/env/config resolution; the resolved
+// value is already within [1, 16], and any out-of-range input is clamped here
+// as a last-resort safety net (the setter never shrinks below 1).
+func SetPageConcurrency(n int) {
+	if n < minPageConcurrency {
+		n = minPageConcurrency
+	}
+	if n > maxPageConcurrency {
+		n = maxPageConcurrency
+	}
+	pageConcurrency = n
+}
+
+// PageConcurrency returns the per-document page parallelism (N).
+func PageConcurrency() int {
+	return pageConcurrency
 }
 
 // ── Page worker pool ─────────────────────────────────────────────────────
@@ -108,11 +151,14 @@ var (
 	pagePool     *utility.WorkerPool[pageTask, pageResult]
 )
 
-// defaultPageWorkerCount sizes the shared page worker pool from the process
-// inference budget: workers beyond that budget only queue rendered bitmaps in
-// memory while they wait for an inference slot.
+// defaultPageWorkerCount sizes the shared page worker pool from the
+// process-wide page concurrency (N), resolved once at server start via
+// SetPageConcurrency. N is independent of the process inference budget: page
+// workers beyond DeepDocConcurrency() simply queue rendered bitmaps while they
+// wait for an inference slot, so sizing the pool to N never over-subscribes
+// inference.
 func defaultPageWorkerCount() int {
-	return min(runtime.GOMAXPROCS(0), DeepDocConcurrency())
+	return PageConcurrency()
 }
 
 func parserPageWorkerPool() *utility.WorkerPool[pageTask, pageResult] {
@@ -136,24 +182,31 @@ func PageWorkerPoolStats() utility.WorkerPoolStats {
 	return parserPageWorkerPool().Stats()
 }
 
-// SetPageWorkerPoolSize adjusts the process-wide PDF page worker pool size,
-// clamped to the process inference budget. Workers beyond that budget have no
-// throughput to gain — rendering is serialized by pdfsync.Mu and inference by
-// the native gate — so they only add CPU contention and hold more rendered
-// bitmaps while they wait. A size of zero or less still panics, as in Resize.
+// SetPageWorkerPoolSize adjusts the process-wide PDF page worker pool size.
+// The pool is sized to the per-document page concurrency (N) at server start;
+// this setter exists for runtime tuning and the throughput benchmark. N is
+// independent of the process inference budget: a page worker not holding an
+// inference slot only queues a rendered bitmap while it waits for one, so a
+// larger pool does not over-subscribe inference. A size of zero or less is
+// floored to 1, matching the Resize contract.
 func SetPageWorkerPoolSize(workers int) {
-	if budget := DeepDocConcurrency(); workers > budget {
-		workers = budget
+	if workers <= 0 {
+		workers = 1
 	}
 	parserPageWorkerPool().Resize(workers)
 }
 
 // ── Wrapped calls used by the parser pipeline ─────────────────────────────
 //
-// These wrappers guard health and shape, not the process inference budget: that
-// budget is enforced inside the native backend, at the one boundary every ONNX
-// Run passes through (see native.inference_limit.go), so a call site cannot
-// escape it by not going through a wrapper.
+// These wrappers guard health, shape AND the process inference budget: every
+// inference call acquires a slot from the OUTER doctype gate (AcquireInference)
+// before reaching its backend, whether that backend is an in-process ONNX
+// session or a remote inference client. The outer budget equals K, so remote
+// clients can use the full budget. In-process Runs additionally acquire the
+// INNER local gate (doctype.AcquireLocal) inside the native session pool,
+// which clamps them to the core budget so local inference cannot oversubscribe
+// the machine. A call site cannot escape the outer budget by bypassing a
+// backend-specific boundary.
 
 // renderPageToImage renders a page at the default DLA DPI. Native PDFium
 // access inside the engine is serialized by the process-wide pdfsync.Mu
@@ -175,7 +228,20 @@ func (p *Parser) inferDLA(ctx context.Context, doc pdf.DocAnalyzer, pageImg imag
 	if doc == nil || !doc.Health() {
 		return nil, nil
 	}
+	if err := doctype.AcquireInference(ctx); err != nil {
+		return nil, err
+	}
+	defer doctype.ReleaseInference()
+	finish := p.trackModelCall(ctx, "DLA")
+	defer finish()
 	return doc.DLA(ctx, pageImg)
+}
+
+func (p *Parser) trackModelCall(ctx context.Context, operation string) func() {
+	if p == nil || p.Config.OnModelCall == nil {
+		return func() {}
+	}
+	return p.Config.OnModelCall(ctx, operation)
 }
 
 // reportPageInferenceFailure logs one page-local inference failure (DLA, TSR or
@@ -197,6 +263,12 @@ func (p *Parser) inferTSR(ctx context.Context, tb pdf.TableBuilder, cropped imag
 	if tb == nil {
 		return nil, nil
 	}
+	if err := doctype.AcquireInference(ctx); err != nil {
+		return nil, err
+	}
+	defer doctype.ReleaseInference()
+	finish := p.trackModelCall(ctx, "TSR")
+	defer finish()
 	return tb.DetectCells(ctx, cropped)
 }
 
@@ -206,6 +278,12 @@ func (p *Parser) inferOCRDetect(ctx context.Context, doc pdf.DocAnalyzer, pageIm
 	if doc == nil || !doc.Health() {
 		return nil, nil
 	}
+	if err := doctype.AcquireInference(ctx); err != nil {
+		return nil, err
+	}
+	defer doctype.ReleaseInference()
+	finish := p.trackModelCall(ctx, "OCRDetect")
+	defer finish()
 	return doc.OCRDetect(ctx, pageImg)
 }
 
@@ -215,6 +293,12 @@ func (p *Parser) inferOCRRecognize(ctx context.Context, doc pdf.DocAnalyzer, cro
 	if doc == nil || !doc.Health() {
 		return nil, nil
 	}
+	if err := doctype.AcquireInference(ctx); err != nil {
+		return nil, err
+	}
+	defer doctype.ReleaseInference()
+	finish := p.trackModelCall(ctx, "OCRRecognize")
+	defer finish()
 	return doc.OCRRecognize(ctx, cropped)
 }
 
@@ -244,6 +328,12 @@ func (p *Parser) inferOCRRecognizeBatch(ctx context.Context, doc pdf.DocAnalyzer
 	if doc == nil || !doc.Health() {
 		return nil, nil
 	}
+	if err := doctype.AcquireInference(ctx); err != nil {
+		return nil, err
+	}
+	defer doctype.ReleaseInference()
+	finish := p.trackModelCall(ctx, "OCRRecognize")
+	defer finish()
 	return br.OCRRecognizeBatch(ctx, crops)
 }
 

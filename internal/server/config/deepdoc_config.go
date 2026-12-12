@@ -17,36 +17,54 @@
 package config
 
 import (
+	"strings"
+
 	"github.com/spf13/viper"
 )
 
-// DeepDocConfig holds DeepDoc (in-process ONNX) inference settings.
 type DeepDocConfig struct {
-	// InferenceConcurrency bounds how many DeepDoc ONNX Runs this process may
-	// have in flight at once. Each Run is single-threaded (intraOpThreads = 1
-	// in the native package), so this is also the number of cores inference may
-	// occupy. Default 4.
-	InferenceConcurrency int `mapstructure:"inference_concurrency"`
+	Name string `mapstructure:"name"`
+	Host string `mapstructure:"host"`
+	Port int    `mapstructure:"port"`
+	// DefaultInferenceURL is the startup-configured DeepDoc inference service
+	// URL used when a parse request does not name a specific instance.
+	DefaultInferenceURL string `mapstructure:"default_inference_url"`
 }
 
-// ParseDeepDocConfig populates DeepDocConfig from the viper instance. It reads
-// only the deepdoc.inference_concurrency YAML key (default 4). The environment
-// variable RAGFLOW_DEEPDOC_INFERENCE_CONCURRENCY does NOT override it here:
-// v.Sub("deepdoc") does not inherit viper's AutomaticEnv settings (env prefix,
-// replacer, AutomaticEnv are all dropped by Sub), so the env override would be
-// missed if applied only through viper. The env override is therefore resolved
-// later in the server boot path by cmd.resolveDeepDocInferenceConcurrency via
-// os.Getenv, which also applies the --deepdoc-inference-concurrency CLI flag
-// (highest precedence) over both.
 func (c *Config) ParseDeepDocConfig(v *viper.Viper) error {
-	c.deepdoc.InferenceConcurrency = 4
-	if sub := v.Sub("deepdoc"); sub != nil && sub.IsSet("inference_concurrency") {
-		c.deepdoc.InferenceConcurrency = sub.GetInt("inference_concurrency")
+	c.deepdoc.Name = "deepdoc"
+	c.deepdoc.Host = "localhost"
+	c.deepdoc.Port = 9388
+
+	if v.IsSet("deepdoc.name") {
+		c.deepdoc.Name = v.GetString("deepdoc.name")
 	}
+
+	if v.IsSet("deepdoc.host") {
+		c.deepdoc.Host = v.GetString("deepdoc.host")
+	}
+
+	if v.IsSet("deepdoc.port") {
+		c.deepdoc.Port = v.GetInt("deepdoc.port")
+	}
+
+	// TrimSpace so a whitespace-only value is treated as unconfigured; the
+	// instance resolver relies on this being authoritative.
+	c.deepdoc.DefaultInferenceURL = strings.TrimSpace(v.GetString("deepdoc.default_inference_url"))
+
 	return nil
 }
 
-// GetDeepDocConfig returns the parsed DeepDoc configuration.
-func (c *Config) GetDeepDocConfig() *DeepDocConfig {
-	return &c.deepdoc
+func (c *Config) GetDeepDocServerConfig() DeepDocConfig {
+	return c.deepdoc
+}
+
+func (c *Config) SetDeepDocServerPort(port int) {
+	c.deepdoc.Port = port
+}
+
+// GetDeepDocDefaultInferenceURL returns the startup-configured default
+// inference URL (trimmed; empty means unconfigured).
+func (c *Config) GetDeepDocDefaultInferenceURL() string {
+	return c.deepdoc.DefaultInferenceURL
 }

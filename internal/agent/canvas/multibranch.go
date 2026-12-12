@@ -14,7 +14,7 @@
 //  limitations under the License.
 //
 
-// multibranch.go — runtime branch wiring for Switch / Categorize.
+// multibranch.go — runtime branch wiring for control and exception paths.
 //
 // Switch and Categorize are control-flow components that produce a
 // `_next` output identifying which downstream child should run at
@@ -55,13 +55,13 @@ import (
 // branchableControlNames is the case-insensitive set of component
 // names that produce a runtime `_next` field and therefore qualify
 // for MultiBranch wiring. Switch emits _next as a single cpn_id
-// string; Categorize emits it as a list (see the package comment
-// above for the current status). The set is small on purpose: adding
-// a new entry requires the component body to emit outputs["_next"]
-// in a shape wireMultiBranches can consume.
+// string; Categorize and ScoredSwitch emit it as a list. The set is
+// small on purpose: adding a new entry requires the component body
+// to emit outputs["_next"] in a shape wireMultiBranches can consume.
 var branchableControlNames = map[string]bool{
-	"switch":     true,
-	"categorize": true,
+	"switch":       true,
+	"categorize":   true,
+	"scoredswitch": true,
 }
 
 // isBranchableControl reports whether the component name is one of
@@ -72,9 +72,8 @@ func isBranchableControl(name string) bool {
 	return branchableControlNames[strings.ToLower(name)]
 }
 
-// wireMultiBranches registers an eino MultiBranch on every
-// branchable parent that has at least one declared downstream
-// child. Pass-2 already wired AddInput edges from parent to each
+// wireMultiBranches registers an eino MultiBranch on control parents and
+// parents with exception targets. Pass-2 already wired AddInput edges from parent to each
 // child; the branch adds the control-only gating so only the
 // chosen child fires at runtime.
 //
@@ -103,7 +102,8 @@ func wireMultiBranches(
 		if loopMembers[cpnID] {
 			continue
 		}
-		if !isBranchableControl(comp.Obj.ComponentName) {
+		exceptions := exceptionTargets(comp.Obj.Params)
+		if !isBranchableControl(comp.Obj.ComponentName) && len(exceptions) == 0 {
 			continue
 		}
 		// Filter downstreams: keep only nodes that exist in the
@@ -111,7 +111,7 @@ func wireMultiBranches(
 		// children are all inside a loop body has no
 		// outer-graph routing to install.
 		endNodes := make(map[string]bool, len(comp.Downstream))
-		for _, child := range comp.Downstream {
+		for _, child := range append(append([]string(nil), comp.Downstream...), exceptions...) {
 			if loopMembers[child] {
 				continue
 			}
@@ -128,7 +128,18 @@ func wireMultiBranches(
 		for n := range endNodes {
 			endNodesList = append(endNodesList, n)
 		}
-		cond := makeSwitchBranchCondition(endNodes)
+		fallbackAll := strings.EqualFold(comp.Obj.ComponentName, "ScoredSwitch")
+		cond := makeBranchCondition(endNodes, fallbackAll, branchTargetDependencies(c, cpnID, endNodes))
+		if len(exceptions) > 0 {
+			// Rejoining paths must not pull the opposite exception route into execution.
+			selectNext := makeBranchCondition(endNodes, fallbackAll)
+			cond = func(ctx context.Context, in map[string]any) (map[string]bool, error) {
+				if _, hasNext := in["_next"]; hasNext || isBranchableControl(comp.Obj.ComponentName) {
+					return selectNext(ctx, in)
+				}
+				return selectNext(ctx, map[string]any{"_next": comp.Downstream})
+			}
+		}
 		wf.AddBranch(cpnID, compose.NewGraphMultiBranch(cond, endNodes))
 		out = append(out, branchRegistration{
 			Parent:   cpnID,
@@ -154,28 +165,36 @@ type branchRegistration struct {
 //     statePost handler has already written to state.Outputs and
 //     the lambda has returned).
 //  2. When `_next` is a []any (list of cpn_ids — Python's Switch
-//     can route to multiple targets simultaneously), all entries
-//     that are in the endNodes whitelist are returned as the chosen
-//     set. This mirrors the Python behavior where Switch's "to"
-//     field is a list and every listed cpn_id fires.
+//     can route to multiple targets simultaneously), whitelisted
+//     entries are returned together with their direct branch
+//     dependencies so referenced outputs exist before invocation.
 //  3. When `_next` is a string (single target — legacy or default
 //     path), it is validated against the whitelist and returned as
 //     a single-entry map.
 //  4. Falls back to an empty map when `_next` is absent, empty, or
 //     contains no whitelisted entries. eino treats an empty chosen
-//     set as "no successor" — the workflow simply doesn't continue
-//     past the parent on this path.
-func makeSwitchBranchCondition(endNodes map[string]bool) compose.GraphMultiBranchCondition[map[string]any] {
+//     set as "no successor". ScoredSwitch is the exception: an empty
+//     `_next` continues to every declared downstream child so a
+//     field-extraction run can still deliver its answers.
+func makeSwitchBranchCondition(endNodes map[string]bool, dependencySets ...map[string]map[string]bool) compose.GraphMultiBranchCondition[map[string]any] {
+	return makeBranchCondition(endNodes, false, dependencySets...)
+}
+
+func makeBranchCondition(endNodes map[string]bool, fallbackAll bool, dependencySets ...map[string]map[string]bool) compose.GraphMultiBranchCondition[map[string]any] {
+	var dependencies map[string]map[string]bool
+	if len(dependencySets) > 0 {
+		dependencies = dependencySets[0]
+	}
 	return func(_ context.Context, in map[string]any) (map[string]bool, error) {
 		raw, ok := in["_next"]
-		if !ok {
+		if !ok && !fallbackAll {
 			return nil, nil
 		}
-		chosen := make(map[string]bool, 1)
+		requested := make(map[string]bool, 1)
 		switch v := raw.(type) {
 		case string:
 			if v != "" && endNodes[v] {
-				chosen[v] = true
+				requested[v] = true
 			}
 		case []string:
 			for _, s := range v {
@@ -183,7 +202,7 @@ func makeSwitchBranchCondition(endNodes map[string]bool) compose.GraphMultiBranc
 					continue
 				}
 				if endNodes[s] {
-					chosen[s] = true
+					requested[s] = true
 				}
 			}
 		case []any:
@@ -193,10 +212,50 @@ func makeSwitchBranchCondition(endNodes map[string]bool) compose.GraphMultiBranc
 					continue
 				}
 				if endNodes[s] {
-					chosen[s] = true
+					requested[s] = true
 				}
+			}
+		}
+		if len(requested) == 0 && fallbackAll {
+			for target := range endNodes {
+				requested[target] = true
+			}
+		}
+		chosen := make(map[string]bool, len(requested))
+		for target := range requested {
+			chosen[target] = true
+			for dependency := range dependencies[target] {
+				chosen[dependency] = true
 			}
 		}
 		return chosen, nil
 	}
+}
+
+// branchTargetDependencies records direct-child dependencies so selecting a
+// target also activates any producer needed by its declared inputs.
+func branchTargetDependencies(c *Canvas, parent string, endNodes map[string]bool) map[string]map[string]bool {
+	dependencies := make(map[string]map[string]bool)
+	var visit func(string, map[string]bool)
+	visit = func(target string, seen map[string]bool) {
+		comp, ok := c.Components[target]
+		if !ok {
+			return
+		}
+		for _, upstream := range comp.Upstream {
+			if upstream == parent || !endNodes[upstream] || seen[upstream] {
+				continue
+			}
+			seen[upstream] = true
+			visit(upstream, seen)
+		}
+	}
+	for target := range endNodes {
+		seen := make(map[string]bool)
+		visit(target, seen)
+		if len(seen) > 0 {
+			dependencies[target] = seen
+		}
+	}
+	return dependencies
 }

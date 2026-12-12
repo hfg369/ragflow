@@ -42,6 +42,9 @@ func (f *fakeWriter) ProjectWikiGraph(context.Context, string, string) error {
 	return nil
 }
 func (f *fakeWriter) DropWikiGraph(context.Context, string, string) error { return nil }
+func (f *fakeWriter) removeMergedWikiLinksToPages(context.Context, string, string, []kccommon.Product) error {
+	return nil
+}
 
 // TestMergeStructureDataset_GroupsByName covers G1: structure products are
 // bucketed by name, descriptions folded, source ids unioned, and only
@@ -119,6 +122,10 @@ func TestMergeStructureDataset_IsolatesTemplates(t *testing.T) {
 func TestMergeStructureDataset_RelationsNotDropped(t *testing.T) {
 	c := &Consumer{writer: &fakeWriter{}}
 	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "entity A",
+			Meta: map[string]any{"kind": "entity", "name": "A"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "entity B",
+			Meta: map[string]any{"kind": "entity", "name": "B"}},
 		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "rel desc",
 			Meta: map[string]any{"kind": "relation", "from": "A", "to": "B", "source_chunk_ids": []string{"c1"}}},
 		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "rel desc 2",
@@ -128,10 +135,19 @@ func TestMergeStructureDataset_RelationsNotDropped(t *testing.T) {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
-	if len(fw.buckets) != 1 {
-		t.Fatalf("want 1 relation bucket, got %d", len(fw.buckets))
+	if len(fw.buckets) != 3 {
+		t.Fatalf("want 2 entity buckets and 1 relation bucket, got %d", len(fw.buckets))
 	}
-	b := fw.buckets[0]
+	var b *StructureBucket
+	for i := range fw.buckets {
+		if fw.buckets[i].Type == "relation" {
+			b = &fw.buckets[i]
+			break
+		}
+	}
+	if b == nil {
+		t.Fatalf("missing relation bucket: %+v", fw.buckets)
+	}
 	if b.Type != "relation" || b.FromEntity != "A" || b.ToEntity != "B" {
 		t.Errorf("relation bucket = %+v, want Type=relation From=A To=B", b)
 	}
@@ -143,6 +159,10 @@ func TestMergeStructureDataset_RelationsNotDropped(t *testing.T) {
 func TestMergeStructureDataset_NormalizesRelationIdentity(t *testing.T) {
 	c := &Consumer{writer: &fakeWriter{}}
 	products := []kccommon.Product{
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "entity A",
+			Meta: map[string]any{"kind": "entity", "name": "A"}},
+		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "entity B",
+			Meta: map[string]any{"kind": "entity", "name": "B"}},
 		{Variant: kccommon.VariantStructure, DocID: "d1", Content: "first",
 			Meta: map[string]any{"kind": "relation", "from": " A  ", "to": " B ", "relation_type": " Related  ", "source_chunk_ids": []string{"c1"}}},
 		{Variant: kccommon.VariantStructure, DocID: "d2", Content: "second",
@@ -152,10 +172,20 @@ func TestMergeStructureDataset_NormalizesRelationIdentity(t *testing.T) {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	buckets := c.writer.(*fakeWriter).buckets
-	if len(buckets) != 1 {
-		t.Fatalf("normalized relation identity should produce one bucket, got %d: %+v", len(buckets), buckets)
+	if len(buckets) != 3 {
+		t.Fatalf("normalized relation identity should produce two entity buckets and one relation bucket, got %d: %v", len(buckets), buckets)
 	}
-	if got := len(buckets[0].SourceDocIDs); got != 2 {
+	var relationBucket *StructureBucket
+	for i := range buckets {
+		if buckets[i].Type == "relation" {
+			relationBucket = &buckets[i]
+			break
+		}
+	}
+	if relationBucket == nil {
+		t.Fatalf("missing relation bucket: %+v", buckets)
+	}
+	if got := len(relationBucket.SourceDocIDs); got != 2 {
 		t.Fatalf("relation source docs = %v, want two docs", buckets[0].SourceDocIDs)
 	}
 }
@@ -194,6 +224,9 @@ func TestMergeStructureDataset_DescriptionFallbacks(t *testing.T) {
 			Content: `{"name":"Root","type":"mindmap"}`,
 			Meta:    map[string]any{"kind": "entity", "name": "Root", "entity_type": "mindmap"}},
 		{Variant: kccommon.VariantMindmap, DocID: "d1",
+			Content: `{"name":"Child","type":"mindmap"}`,
+			Meta:    map[string]any{"kind": "entity", "name": "Child", "entity_type": "mindmap"}},
+		{Variant: kccommon.VariantMindmap, DocID: "d1",
 			Content: `{"from":"Root","to":"Child","type":"related"}`,
 			Meta:    map[string]any{"kind": "relation", "from": "Root", "to": "Child", "relation_type": "related"}},
 	}
@@ -201,14 +234,15 @@ func TestMergeStructureDataset_DescriptionFallbacks(t *testing.T) {
 		t.Fatalf("mergeStructureDataset: %v", err)
 	}
 	fw := c.writer.(*fakeWriter)
-	if len(fw.buckets) != 2 {
-		t.Fatalf("want entity and relation buckets, got %d", len(fw.buckets))
+	if len(fw.buckets) != 3 {
+		t.Fatalf("want two entity and one relation bucket, got %d", len(fw.buckets))
 	}
 	for _, b := range fw.buckets {
 		switch b.Type {
 		case "mindmap":
-			if b.Description != "Root" {
-				t.Errorf("entity fallback description = %q, want %q", b.Description, "Root")
+			want := b.Name
+			if b.Description != want {
+				t.Errorf("entity %q fallback description = %q, want %q", b.Name, b.Description, want)
 			}
 		case "relation":
 			if b.Description != "Root related Child" {
@@ -221,13 +255,8 @@ func TestMergeStructureDataset_DescriptionFallbacks(t *testing.T) {
 }
 
 // TestMergeStructureDataset_CompileKwdIsAutotypeNotTemplateKind covers the
-// option-A alignment: the dataset row's compile_kwd is the doc row's inferred
-// compile type (autotype, e.g. "hypergraph"/"mindmap"), NOT the template kind.
-// The template kind travels on the separate TemplateKind field (stamped to
-// compilation_template_kind_kwd by WriteMergedStructure), which is what read/
-// delete paths match on. This mirrors Python _do_build (compile_kwd passes
-// through verbatim) + get_dataset_structure (matches template kind).
-func TestMergeStructureDataset_CompileKwdIsAutotypeNotTemplateKind(t *testing.T) {
+// Dataset rows retain the producing compilation kind, independent of extraction shape.
+func TestMergeStructureDataset_CompileKwdIsCanonicalKind(t *testing.T) {
 	c := &Consumer{writer: &fakeWriter{}}
 	products := []kccommon.Product{
 		{Variant: kccommon.VariantStructure, DocID: "d1", Kind: "knowledge_graph", TemplateID: "tpl-graph",
@@ -248,8 +277,8 @@ func TestMergeStructureDataset_CompileKwdIsAutotypeNotTemplateKind(t *testing.T)
 		b := fw.buckets[i]
 		switch b.Name {
 		case "Engine":
-			if b.CompileKwd != "hypergraph" {
-				t.Errorf("Engine compile_kwd = %q, want autotype \"hypergraph\" (not template kind)", b.CompileKwd)
+			if b.CompileKwd != "graph" {
+				t.Errorf("Engine compile_kwd = %q, want \"graph\"", b.CompileKwd)
 			}
 			if b.TemplateKind != "knowledge_graph" {
 				t.Errorf("Engine TemplateKind = %q, want \"knowledge_graph\"", b.TemplateKind)
@@ -258,8 +287,8 @@ func TestMergeStructureDataset_CompileKwdIsAutotypeNotTemplateKind(t *testing.T)
 				t.Errorf("Engine TemplateID = %q, want \"tpl-graph\"", b.TemplateID)
 			}
 		case "Fuel":
-			if b.CompileKwd != "mindmap" {
-				t.Errorf("Fuel compile_kwd = %q, want autotype \"mindmap\" (not template kind)", b.CompileKwd)
+			if b.CompileKwd != "mind_map" {
+				t.Errorf("Fuel compile_kwd = %q, want \"mind_map\"", b.CompileKwd)
 			}
 			if b.TemplateKind != "mind_map" {
 				t.Errorf("Fuel TemplateKind = %q, want \"mind_map\"", b.TemplateKind)
@@ -298,12 +327,12 @@ func TestDatasetLevelStructureID_StableAndCaseInsensitive(t *testing.T) {
 }
 
 // TestKwdToVariant_MapsStructureSubKinds covers B1a: structure doc-level products
-// stamp their inferred compile kind verbatim (hypergraph/list/set/timeline/
+// stamp their inferred compile kind verbatim (hypergraph/list/set/
 // page_index/...), and KwdToVariant must reverse-map each to VariantStructure so
 // the reader does NOT drop them before the dataset-level merge / nav dispatch.
 func TestKwdToVariant_MapsStructureSubKinds(t *testing.T) {
 	for _, kwd := range []string{
-		"hypergraph", "list", "set", "timeline", "page_index",
+		"hypergraph", "list", "set", "page_index",
 		"session_essence", "session_graph", "knowledge_graph", "graph", "structure",
 	} {
 		v, err := KwdToVariant(kwd)
@@ -338,7 +367,7 @@ func TestProductFromChunkMap_RestoresStructureTreeKind(t *testing.T) {
 		"id":                            "s1",
 		"doc_id":                        "d1",
 		"compile_kwd":                   "list",
-		"kc_payload":                    `{"entities":[]}`,
+		"content_with_weight":           `{"entities":[]}`,
 		"knowledge_graph_kwd":           "graph",
 		"name_kwd":                      "engine",
 		"source_chunk_ids":              []interface{}{"c1"},
@@ -363,7 +392,7 @@ func TestProductFromChunkMap_RestoresStructureTreeKind(t *testing.T) {
 		"id":                            "t1",
 		"doc_id":                        "d1",
 		"compile_kwd":                   "tree",
-		"kc_payload":                    "overall summary",
+		"content_with_weight":           "overall summary",
 		"raptor_kwd":                    "root",
 		"source_chunk_ids":              []interface{}{"c1"},
 		"source_doc_ids":                []interface{}{"d1"},
@@ -375,5 +404,67 @@ func TestProductFromChunkMap_RestoresStructureTreeKind(t *testing.T) {
 	}
 	if kind, _ := tp.Meta["kind"].(string); kind != "root" {
 		t.Errorf("tree Meta.kind = %q, want root (so nav dispatch can pick it)", kind)
+	}
+}
+
+func TestProductFromChunkMap_PreservesStructurePayloadFieldsThroughMerge(t *testing.T) {
+	rows := []map[string]interface{}{
+		{
+			"id": "entity-acme", "doc_id": "d1", "compile_kwd": "knowledge_graph",
+			"content_with_weight": `{"name":" Acme Corp ","type":"organization","description":"Supplier"}`,
+			"knowledge_graph_kwd": "graph", "type_kwd": "entity", "name_kwd": "acme corp",
+		},
+		{
+			"id": "entity-beta", "doc_id": "d1", "compile_kwd": "knowledge_graph",
+			"content_with_weight": `{"text":"Beta Ltd","type":"organization","description":"Vendor"}`,
+			"knowledge_graph_kwd": "graph", "type_kwd": "entity", "name_kwd": "beta ltd",
+		},
+		{
+			"id": "relation-supplies", "doc_id": "d1", "compile_kwd": "knowledge_graph",
+			"content_with_weight": `{"from":"Acme Corp","to":"Beta Ltd","type":"supplies","description":"supply"}`,
+			"knowledge_graph_kwd": "graph", "type_kwd": "relation",
+			"from_entity_kwd": " ACME CORP ", "to_entity_kwd": "BETA LTD ",
+		},
+		{
+			"id": "relation-owns", "doc_id": "d1", "compile_kwd": "knowledge_graph",
+			"content_with_weight": `{"from":"Acme Corp","to":"Beta Ltd","type":"owns","description":"ownership"}`,
+			"knowledge_graph_kwd": "graph", "type_kwd": "relation",
+			"from_entity_kwd": " ACME CORP ", "to_entity_kwd": "BETA LTD ",
+		},
+	}
+	products := make([]kccommon.Product, 0, len(rows))
+	for _, row := range rows {
+		product, ok := productFromChunkMap(row, "t1", kccommon.VariantStructure)
+		if !ok {
+			t.Fatalf("row %q should reconstruct", row["id"])
+		}
+		products = append(products, product)
+	}
+
+	c := &Consumer{writer: &fakeWriter{}}
+	if err := c.mergeStructureDataset(context.Background(), "t1", "kb1", products); err != nil {
+		t.Fatalf("mergeStructureDataset: %v", err)
+	}
+	buckets := c.writer.(*fakeWriter).buckets
+	if len(buckets) != 4 {
+		t.Fatalf("want 2 entities and 2 typed relations, got %d: %+v", len(buckets), buckets)
+	}
+	entities := map[string]bool{}
+	relations := map[string]bool{}
+	for _, bucket := range buckets {
+		if bucket.Type == "relation" {
+			relations[bucket.RelationType] = true
+			if bucket.FromEntity != "Acme Corp" || bucket.ToEntity != "Beta Ltd" {
+				t.Errorf("relation endpoints = %q -> %q, want trimmed entity spellings", bucket.FromEntity, bucket.ToEntity)
+			}
+			continue
+		}
+		entities[bucket.Name] = true
+	}
+	if !entities["Acme Corp"] || !entities["Beta Ltd"] {
+		t.Errorf("entity display names = %v, want extracted spelling", entities)
+	}
+	if !relations["supplies"] || !relations["owns"] {
+		t.Errorf("relation types = %v, want supplies and owns", relations)
 	}
 }

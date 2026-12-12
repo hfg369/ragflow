@@ -1,27 +1,13 @@
-import { ConfirmDeleteDialog } from '@/components/confirm-delete-dialog';
-import { ExpandableSearchInput } from '@/components/expandable-search-input';
-import { SelectWithSearch } from '@/components/originui/select-with-search';
-import { SkeletonCard } from '@/components/skeleton-card';
-import { Button } from '@/components/ui/button';
+import { type ClickableNode } from '@/components/structure-graph/representation-renderer';
 import { CompilationTemplateKind } from '@/constants/compilation';
-import {
-  useDeleteDocumentStructureGraph,
-  useFetchDocumentClaims,
-} from '@/hooks/use-document-request';
-import { useIsGoBackend } from '@/utils/backend-variant';
-import { Trash2 } from 'lucide-react';
+import { useFetchDocumentClaims } from '@/hooks/use-document-request';
 import { memo, useCallback, useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
-import {
-  type ClickableNode,
-  RepresentationRenderer,
-} from '@/components/structure-graph/representation-renderer';
 import type {
   ClaimsPanelState,
   EvidencePanelState,
 } from './components/claim-list';
-import { RepresentationSelect } from './components/representation-select';
 import { useGraphEntitySearch } from './hooks/use-graph-entity-search';
+import { RepresentationContent } from './representation-content';
 
 export type {
   ClaimsPanelState,
@@ -29,7 +15,9 @@ export type {
 } from './components/claim-list';
 
 interface RepresentationProps {
-  onNodeClick?: (node: ClickableNode) => void;
+  // The template select lives in the page's tab row, so the graph/entity
+  // search state is owned by the view switch above and passed down as one bag.
+  graphSearch: ReturnType<typeof useGraphEntitySearch>;
   // The claims / evidence panels belong to the artifact page's middle column,
   // not inside this tree view. The selection still lives here (it is driven by
   // node clicks), but the resolved content is published upward and the page
@@ -39,37 +27,16 @@ interface RepresentationProps {
 }
 
 function Representation({
-  onNodeClick,
+  graphSearch,
   onClaimsPanelChange,
   onEvidencePanelChange,
 }: RepresentationProps) {
-  const { t } = useTranslation();
-  const isGo = useIsGoBackend();
-  const { deleteDocumentStructureGraph, loading: deleting } =
-    useDeleteDocumentStructureGraph();
-
   const [claimsLeaf, setClaimsLeaf] = useState<ClickableNode | null>(null);
   const [evidenceDetail, setEvidenceDetail] = useState<ClickableNode | null>(
     null,
   );
 
-  const {
-    data,
-    loading,
-    templates,
-    selectedTemplateId,
-    selectedTemplate,
-    isGraphKind,
-    entityOptions,
-    searchKeyword,
-    graphSelectValue,
-    highlightNodeId,
-    handleSelectEntity,
-    handleNoMatchEnter,
-    handleSearchKeywordChange,
-    handleTemplateChange,
-    handleNodeClick,
-  } = useGraphEntitySearch(onNodeClick);
+  const { selectedTemplateId, selectedTemplate, handleNodeClick } = graphSearch;
 
   // Tree leaves carry a claim-count badge: clicking one opens its claims in the
   // artifact page's middle column, in addition to the usual chunk navigation.
@@ -204,69 +171,11 @@ function Representation({
     [handleNodeClick, supportsClaims],
   );
 
-  const handleDelete = useCallback(async () => {
-    if (!selectedTemplateId) return;
-    await deleteDocumentStructureGraph(selectedTemplateId);
-  }, [deleteDocumentStructureGraph, selectedTemplateId]);
-
   return (
-    <section className="p-5 rounded-2xl h-full flex flex-col">
-      <div className="flex items-center gap-2">
-        <RepresentationSelect
-          templates={templates}
-          value={selectedTemplateId}
-          onChange={handleTemplateChange}
-        />
-        <div className="min-w-0">
-          {isGraphKind ? (
-            <SelectWithSearch
-              options={entityOptions}
-              value={graphSelectValue}
-              onChange={handleSelectEntity}
-              placeholder={t('knowledgeCompilation.searchEntity')}
-              allowClear
-              onNoMatchEnter={handleNoMatchEnter}
-              disableAutoSelectOnEnter
-            />
-          ) : (
-            <ExpandableSearchInput
-              value={searchKeyword}
-              onChange={handleSearchKeywordChange}
-              placeholder={t('common.search')}
-            />
-          )}
-        </div>
-        {templates.length > 0 && !isGo && (
-          <ConfirmDeleteDialog onOk={handleDelete}>
-            <Button
-              variant="ghost"
-              size="icon"
-              type="button"
-              disabled={deleting}
-              aria-label={t('common.delete', 'Delete')}
-              className="ml-auto shrink-0"
-            >
-              <Trash2 className="h-5 w-5" />
-            </Button>
-          </ConfirmDeleteDialog>
-        )}
-      </div>
-      {loading && !data && <SkeletonCard className="mt-6" />}
-      {!(loading && !data) && templates.length === 0 && (
-        <div className="mt-6 text-text-secondary">
-          {t('knowledgeCompilation.representationEmpty')}
-        </div>
-      )}
-      {!(loading && !data) && templates.length > 0 && (
-        <RepresentationRenderer
-          template={selectedTemplate}
-          onNodeClick={handleNodeClickWithClaims}
-          highlightNodeId={highlightNodeId}
-          totalEntities={data?.total_entities}
-          returnedEntities={data?.returned_entities}
-        />
-      )}
-    </section>
+    <RepresentationContent
+      graphSearch={graphSearch}
+      onNodeClick={handleNodeClickWithClaims}
+    />
   );
 }
 

@@ -5,22 +5,28 @@ import {
 } from '@/hooks/use-dataset-generate';
 import {
   DatasetNavKeys,
-  useDeleteDatasetNav,
-  useDeleteDatasetNavNode,
   useFetchDatasetNav,
   useFetchDatasetNavChildren,
 } from '@/hooks/use-dataset-nav-request';
-import { useFetchDocumentStructureGraphById } from '@/hooks/use-document-request';
+import {
+  DocumentStructureKeys,
+  useFetchDocumentStructureGraphById,
+  useFetchDocumentStructuresByIds,
+} from '@/hooks/use-document-request';
 import { useKnowledgeBaseId } from '@/hooks/use-knowledge-request';
 import { DatasetNavNode } from '@/interfaces/database/dataset-nav';
 import { IStructureGraphTemplate } from '@/interfaces/database/document-structure';
-import { useIsGoBackend } from '@/utils/backend-variant';
 import { useQueryClient } from '@tanstack/react-query';
 import { useDebounce } from 'ahooks';
 import { trim } from 'lodash';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import { searchPreloadDocIds } from '../utils/nav-tree';
 import { useRunEndEffect } from './use-run-end-effect';
+
+// NAV_SEARCH_PRELOAD_LIMIT bounds how many chapter trees a search preloads: one
+// structure graph per hit, and a search may match hundreds of documents.
+const NAV_SEARCH_PRELOAD_LIMIT = 20;
 
 export interface SelectedNavNode {
   parentName: string | null;
@@ -45,9 +51,6 @@ export function useCompilationNav() {
     loading: navLoading,
     isError: navError,
   } = useFetchDatasetNav(debouncedKeywords);
-  const { deleteNav, loading: deleteNavLoading } = useDeleteDatasetNav();
-  const { deleteNavNode, loading: deleteNodeLoading } =
-    useDeleteDatasetNavNode();
 
   const [loadingParent, setLoadingParent] = useState<string | null>(null);
   const [childrenMap, setChildrenMap] = useState<
@@ -57,7 +60,7 @@ export function useCompilationNav() {
     Record<string, boolean>
   >({});
   const [loadingDocId, setLoadingDocId] = useState<string | null>(null);
-  const [structureMap, setStructureMap] = useState<
+  const [expandedStructureMap, setExpandedStructureMap] = useState<
     Record<string, IStructureGraphTemplate[]>
   >({});
   const [selectedNode, setSelectedNode] = useState<SelectedNavNode | null>(
@@ -66,9 +69,25 @@ export function useCompilationNav() {
 
   const { data: childrenData, isError: childrenError } =
     useFetchDatasetNavChildren(loadingParent, activeKeywords);
-  // Opened documents get their FULL structure graph, without the nav keywords: a
-  // keyword-filtered read would hide every entity that does not match (keyword
-  // drill-down lives in the structure view's own search box).
+
+  // Every hit's chapter tree, preloaded below because the results mount already
+  // expanded — nothing would otherwise ask for them.
+  //
+  // One hit costs one structure-graph request and a search is not bounded by a
+  // page (the nav list is read with page size 10000), so the preload is capped at
+  // what a panel can show at once; a hit past the cap still expands, because
+  // onExpand fetches its graph on demand.
+  const preloadDocIds = useMemo(
+    () =>
+      activeKeywords
+        ? searchPreloadDocIds(navList?.items, NAV_SEARCH_PRELOAD_LIMIT)
+        : [],
+    [activeKeywords, navList],
+  );
+
+  // Always the whole structure graph, in search mode too: the tree prunes it to
+  // the matched chapters itself, while a keyword-scoped response would arrive
+  // already cut and could not be pruned back.
   const { data: structureData, isPlaceholderData: structurePlaceholder } =
     useFetchDocumentStructureGraphById(kbId, loadingDocId ?? '');
 
@@ -116,7 +135,7 @@ export function useCompilationNav() {
     // keepPreviousData serves the previous document's graph while the new one
     // loads; only store the response once it belongs to loadingDocId.
     if (loadingDocId && structureData && !structurePlaceholder) {
-      setStructureMap((prev) => ({
+      setExpandedStructureMap((prev) => ({
         ...prev,
         [loadingDocId]: structureData.templates,
       }));
@@ -127,7 +146,7 @@ export function useCompilationNav() {
     setChildrenMap({});
     setChildrenErrorParents({});
     setLoadingParent(null);
-    setStructureMap({});
+    setExpandedStructureMap({});
     setLoadingDocId(null);
   }, []);
 
@@ -137,17 +156,30 @@ export function useCompilationNav() {
     clearExpandedData();
   }, [activeKeywords, clearExpandedData]);
 
+  const preloadedStructures = useFetchDocumentStructuresByIds(
+    kbId,
+    preloadDocIds,
+  );
+
+  const structureMap = useMemo(
+    () => ({ ...expandedStructureMap, ...preloadedStructures }),
+    [expandedStructureMap, preloadedStructures],
+  );
+
   const queryClient = useQueryClient();
-  const isGo = useIsGoBackend();
-  // Go: the nav tree is a by-product of tree/structure knowledge compilation.
+  // The nav tree is a by-product of tree/structure knowledge compilation.
   // Poll the Tree-scoped scheduler status (kind "raptor" normalizes to "Tree")
   // so the view can surface compile progress/logs and refresh the tree when a
-  // run ends. Python keeps the read-only behavior (no polling, no log UI).
-  const { data: navRunData } = useTraceRunData(GenerateType.Raptor, isGo);
+  // run ends.
+  const { data: navRunData } = useTraceRunData(GenerateType.Raptor);
   const { status: navStatus } = useGenerateStatus(navRunData);
 
   const handleCompileRunEnd = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: DatasetNavKeys.all(kbId) });
+    // The chapter trees are keyed by document, not by the nav tree, so the nav
+    // invalidation above leaves them stale — including the ones the search
+    // preloaded, whose queries stay mounted and would never refetch.
+    queryClient.invalidateQueries({ queryKey: DocumentStructureKeys.all() });
     // Children/structure data cached in local state predates the compile, and
     // invalidation cannot refetch their inactive queries — drop the maps so
     // re-expansion fetches fresh data.
@@ -180,54 +212,6 @@ export function useCompilationNav() {
     },
     [structureMap],
   );
-
-  const removeChild = useCallback((parentName: string, childName: string) => {
-    setChildrenMap((prev) => {
-      const children = prev[parentName];
-      if (!children) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [parentName]: children.filter((node) => node.name !== childName),
-      };
-    });
-  }, []);
-
-  const dropChildren = useCallback((name: string) => {
-    setChildrenMap((prev) => {
-      if (!(name in prev)) {
-        return prev;
-      }
-      const next = { ...prev };
-      delete next[name];
-      return next;
-    });
-    setChildrenErrorParents((prev) => {
-      if (!(name in prev)) {
-        return prev;
-      }
-      const next = { ...prev };
-      delete next[name];
-      return next;
-    });
-  }, []);
-
-  const dropStructure = useCallback((docId: string) => {
-    setStructureMap((prev) => {
-      if (!(docId in prev)) {
-        return prev;
-      }
-      const next = { ...prev };
-      delete next[docId];
-      return next;
-    });
-  }, []);
-
-  const resetNav = useCallback(() => {
-    setSelectedNode(null);
-    clearExpandedData();
-  }, [clearExpandedData]);
 
   const handleKeywordsChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -274,52 +258,6 @@ export function useCompilationNav() {
     [],
   );
 
-  const handleDeleteAll = useCallback(async () => {
-    const data = await deleteNav();
-    if (data?.code === 0) {
-      resetNav();
-    }
-  }, [deleteNav, resetNav]);
-
-  const handleDeleteNode = useCallback(
-    async (name: string, parentName: string | null) => {
-      const removed = parentName
-        ? childrenMap[parentName]?.find((node) => node.name === name)
-        : undefined;
-      const data = await deleteNavNode(name);
-      if (data?.code === 0) {
-        if (parentName) {
-          // The children query of this parent may have no active observer, so
-          // invalidation alone would not refetch — filter the local map too.
-          removeChild(parentName, name);
-          // A deleted sub-cluster may have loaded children; a deleted document
-          // may have a loaded structure graph. Drop both from the local maps.
-          dropChildren(name);
-          if (removed?.doc_id) {
-            dropStructure(removed.doc_id);
-          }
-          setSelectedNode((current) =>
-            (current?.parentName === parentName && current?.name === name) ||
-            (removed?.doc_id && current?.docId === removed.doc_id)
-              ? null
-              : current,
-          );
-        } else {
-          dropChildren(name);
-          // Clear the selection when the deleted root is the selected node
-          // itself or the parent of the selected child.
-          setSelectedNode((current) =>
-            current?.parentName === name ||
-            (current?.parentName === null && current?.name === name)
-              ? null
-              : current,
-          );
-        }
-      }
-    },
-    [deleteNavNode, childrenMap, removeChild, dropChildren, dropStructure],
-  );
-
   return {
     navList,
     navLoading,
@@ -330,15 +268,11 @@ export function useCompilationNav() {
     childrenErrorParents,
     structureMap,
     selectedNode,
-    deleteNavLoading,
-    deleteNodeLoading,
     navRunData,
     navStatus,
     handleKeywordsChange,
     handleNodeClick,
     handleNodeExpand,
     handleEntityClick,
-    handleDeleteAll,
-    handleDeleteNode,
   };
 }

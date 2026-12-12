@@ -123,22 +123,18 @@ func TestFileOutputsJSONRoundTrip(t *testing.T) {
 
 func TestParserOutputsJSONRoundTrip(t *testing.T) {
 	original := ParserOutputs{
-		Name:         "input.pdf",
-		FileType:     "pdf",
-		OutputFormat: "json",
-		JSON:         []map[string]any{{"text": "hello", "doc_type_kwd": "text"}},
-		Lang:         "English",
-		File:         map[string]any{"name": "input.pdf", "page_count": float64(1)},
-		DocID:        "doc-1",
-		Bucket:       "bucket-1",
-		Path:         "tenant/doc-1.pdf",
+		Name:     "input.pdf",
+		FileType: "pdf",
+		JSON:     []map[string]any{{"text": "hello", "doc_type_kwd": "text"}},
+		Lang:     "English",
+		File:     map[string]any{"name": "input.pdf", "page_count": float64(1)},
+		DocID:    "doc-1",
+		Bucket:   "bucket-1",
+		Path:     "tenant/doc-1.pdf",
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(data), `"output_format":"json"`) {
-		t.Errorf("expected output_format in JSON, got %s", data)
 	}
 	if !strings.Contains(string(data), `"file_type":"pdf"`) {
 		t.Errorf("expected file_type in JSON, got %s", data)
@@ -146,9 +142,6 @@ func TestParserOutputsJSONRoundTrip(t *testing.T) {
 	var decoded ParserOutputs
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
-	}
-	if decoded.OutputFormat != "json" {
-		t.Errorf("OutputFormat round-trip mismatch: got %q", decoded.OutputFormat)
 	}
 	if decoded.FileType != "pdf" {
 		t.Errorf("FileType round-trip mismatch: got %q", decoded.FileType)
@@ -169,9 +162,8 @@ func TestParserOutputsJSONRoundTrip(t *testing.T) {
 
 func TestParserOutputsJSONRoundTripPreservesEmptyItems(t *testing.T) {
 	original := ParserOutputs{
-		Name:         "empty.txt",
-		OutputFormat: "json",
-		JSON:         []map[string]any{},
+		Name: "empty.txt",
+		JSON: []map[string]any{},
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
@@ -203,20 +195,14 @@ func TestChunkerFromUpstreamValidate(t *testing.T) {
 }
 
 func TestChunkerFromUpstreamJSONRoundTrip(t *testing.T) {
-	md := "# title"
 	original := ChunkerFromUpstream{
-		Name:           "doc.pdf",
-		FileType:       "pdf",
-		OutputFormat:   PayloadFormatChunks,
-		Chunks:         []ChunkDoc{{Text: "alpha"}},
-		MarkdownResult: &md,
+		Name:     "doc.pdf",
+		FileType: "pdf",
+		Chunks:   []ChunkDoc{{Text: "alpha"}},
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(data), `"output_format":"chunks"`) {
-		t.Errorf("expected output_format in JSON, got %s", data)
 	}
 	if !strings.Contains(string(data), `"file_type":"pdf"`) {
 		t.Errorf("expected file_type in JSON, got %s", data)
@@ -225,7 +211,7 @@ func TestChunkerFromUpstreamJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if decoded.Name != "doc.pdf" || decoded.OutputFormat != PayloadFormatChunks {
+	if decoded.Name != "doc.pdf" {
 		t.Errorf("round-trip mismatch: %+v", decoded)
 	}
 	if decoded.FileType != "pdf" {
@@ -237,20 +223,12 @@ func TestChunkerFromUpstreamJSONRoundTrip(t *testing.T) {
 }
 
 func TestChunkDocSpreadsheetFieldsRoundTrip(t *testing.T) {
-	sheetIndex, rowStart, rowEnd, colStart, colEnd := 2, 42, 42, 1, 3
+	sheetIndex := 2
 	original := ChunkDoc{
-		Text:       "ID：A-100; Status：paid",
-		DocType:    "text",
-		CKType:     "table_row",
-		TableID:    "sheet-2",
+		Text:       "<table><tr><th>ID</th></tr></table>",
+		DocType:    "table",
 		Sheet:      "Orders",
 		SheetIndex: &sheetIndex,
-		Headers:    []string{"ID", "Status", "Note"},
-		Cells:      []string{"A-100", "paid", ""},
-		RowStart:   &rowStart,
-		RowEnd:     &rowEnd,
-		ColStart:   &colStart,
-		ColEnd:     &colEnd,
 	}
 
 	data, err := json.Marshal(original)
@@ -261,34 +239,66 @@ func TestChunkDocSpreadsheetFieldsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if decoded.TableID != original.TableID || decoded.Sheet != original.Sheet {
-		t.Fatalf("spreadsheet identity mismatch: got table=%q sheet=%q", decoded.TableID, decoded.Sheet)
+	if decoded.Sheet != original.Sheet {
+		t.Fatalf("sheet mismatch: got %q", decoded.Sheet)
 	}
 	if decoded.SheetIndex == nil || *decoded.SheetIndex != sheetIndex {
 		t.Fatalf("sheet index mismatch: got %v", decoded.SheetIndex)
 	}
-	if decoded.RowStart == nil || *decoded.RowStart != rowStart || decoded.RowEnd == nil || *decoded.RowEnd != rowEnd {
-		t.Fatalf("row range mismatch: start=%v end=%v", decoded.RowStart, decoded.RowEnd)
+}
+
+// TestChunkDocLegacyRowIRKeysPassThrough: the deleted row-IR keys (table_id,
+// headers, cells and the per-row coordinate fields) are no longer typed
+// fields, but payloads that still carry them must survive a decode/encode
+// round trip through Extra; the index boundary strips them from the store.
+func TestChunkDocLegacyRowIRKeysPassThrough(t *testing.T) {
+	var decoded ChunkDoc
+	raw := `{"text":"row","doc_type_kwd":"text","table_id":"sheet-2","headers":["ID","Status"],"cells":["A-100","paid"],"row_start":42,"row_end":42,"col_start":1,"col_end":3}`
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
 	}
-	if decoded.ColStart == nil || *decoded.ColStart != colStart || decoded.ColEnd == nil || *decoded.ColEnd != colEnd {
-		t.Fatalf("column range mismatch: start=%v end=%v", decoded.ColStart, decoded.ColEnd)
+	out := decoded.ToMap()
+	for _, key := range []string{"table_id", "headers", "cells", "row_start", "row_end", "col_start", "col_end"} {
+		if _, ok := out[key]; !ok {
+			t.Errorf("legacy key %q lost in round trip: %#v", key, out)
+		}
 	}
-	if !reflect.DeepEqual(decoded.Headers, original.Headers) || !reflect.DeepEqual(decoded.Cells, original.Cells) {
-		t.Fatalf("cells mismatch: headers=%v cells=%v", decoded.Headers, decoded.Cells)
+}
+
+func TestChunkDocVisualParentMetadataRoundTrip(t *testing.T) {
+	imageItem := map[string]any{
+		"text":            "caption",
+		"doc_type_kwd":    "image",
+		"image":           "aGVsbG8=",
+		"parent_table_id": "docx-table-1",
+		"row_index":       2,
+		"column_index":    3,
+		"media_order":     4,
+	}
+	doc, err := ChunkDocFromMap(imageItem)
+	if err != nil {
+		t.Fatalf("ChunkDocFromMap: %v", err)
+	}
+	got := doc.ToMap()
+	for key, want := range map[string]any{
+		"parent_table_id": "docx-table-1",
+		"row_index":       float64(2),
+		"column_index":    float64(3),
+		"media_order":     float64(4),
+	} {
+		if got[key] != want {
+			t.Errorf("metadata %q = %v, want %v", key, got[key], want)
+		}
 	}
 }
 
 func TestChunkerOutputsJSONRoundTrip(t *testing.T) {
 	original := ChunkerOutputs{
-		OutputFormat: PayloadFormatChunks,
-		Chunks:       []ChunkDoc{{Text: "alpha"}, {Text: "beta"}},
+		Chunks: []ChunkDoc{{Text: "alpha"}, {Text: "beta"}},
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(data), `"output_format":"chunks"`) {
-		t.Errorf("expected output_format in JSON, got %s", data)
 	}
 	var decoded ChunkerOutputs
 	if err := json.Unmarshal(data, &decoded); err != nil {
@@ -335,7 +345,7 @@ func TestTitleChunkerParamDefaults(t *testing.T) {
 
 func TestTitleChunkerParamValidate(t *testing.T) {
 	// Method=hierarchy with no levels -> error.
-	p := TitleChunkerParam{Method: "hierarchy"}
+	p := TitleChunkerParam{Method: "hierarchy", ChunkTokenCap: 512}
 	if err := p.Validate(); err == nil {
 		t.Fatal("expected error when Method=hierarchy with no levels")
 	}
@@ -344,19 +354,20 @@ func TestTitleChunkerParamValidate(t *testing.T) {
 	if err := p.Validate(); err == nil {
 		t.Fatal("expected error when Method=hierarchy with no hierarchy number")
 	}
-	// Method=hierarchy with levels and a positive hierarchy -> OK.
+	// Method=hierarchy with levels, a positive hierarchy and the default cap
+	// -> OK.
 	h := 2
 	p.Hierarchy = &h
 	if err := p.Validate(); err != nil {
 		t.Fatalf("Validate unexpectedly failed: %v", err)
 	}
-	// Method=group with levels -> OK.
-	p = TitleChunkerParam{Method: "group", Levels: [][]string{{"^# "}}}
+	// Method=group with levels and the default cap -> OK.
+	p = TitleChunkerParam{Method: "group", Levels: [][]string{{"^# "}}, ChunkTokenCap: 512}
 	if err := p.Validate(); err != nil {
 		t.Fatalf("Validate unexpectedly failed: %v", err)
 	}
 	// Method=group with no levels -> error.
-	p = TitleChunkerParam{Method: "group"}
+	p = TitleChunkerParam{Method: "group", ChunkTokenCap: 512}
 	if err := p.Validate(); err == nil {
 		t.Fatal("expected error when Method=group with no levels")
 	}
@@ -364,7 +375,7 @@ func TestTitleChunkerParamValidate(t *testing.T) {
 
 func TestGroupTitleChunkerParamAlias(t *testing.T) {
 	// The alias must be assignable from a TitleChunkerParam value.
-	var gp GroupTitleChunkerParam = TitleChunkerParam{Method: "group", Levels: [][]string{{"^# "}}}
+	var gp GroupTitleChunkerParam = TitleChunkerParam{Method: "group", Levels: [][]string{{"^# "}}, ChunkTokenCap: 512}
 	if err := gp.Validate(); err != nil {
 		t.Fatalf("group param via alias failed Validate: %v", err)
 	}
@@ -372,9 +383,48 @@ func TestGroupTitleChunkerParamAlias(t *testing.T) {
 
 func TestHierarchyTitleChunkerParamAlias(t *testing.T) {
 	h := 1
-	var hp HierarchyTitleChunkerParam = TitleChunkerParam{Method: "hierarchy", Levels: [][]string{{"^# "}}, Hierarchy: &h}
+	var hp HierarchyTitleChunkerParam = TitleChunkerParam{Method: "hierarchy", Levels: [][]string{{"^# "}}, Hierarchy: &h, ChunkTokenCap: 512}
 	if err := hp.Validate(); err != nil {
 		t.Fatalf("hierarchy param via alias failed Validate: %v", err)
+	}
+}
+
+func TestTableChunkerParamDefaultsAndValidate(t *testing.T) {
+	p := TableChunkerParam{}.Defaults()
+	if p.RowsPerChunk != 1 {
+		t.Fatalf("default rows_per_chunk = %d, want 1", p.RowsPerChunk)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("default TableChunkerParam failed Validate: %v", err)
+	}
+
+	raw, err := json.Marshal(TableChunkerParam{RowsPerChunk: 5})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded TableChunkerParam
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if decoded.RowsPerChunk != 5 {
+		t.Fatalf("decoded rows_per_chunk = %d, want 5", decoded.RowsPerChunk)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("valid TableChunkerParam failed Validate: %v", err)
+	}
+
+	for _, good := range []int{1, 5, MaxTableChunkerRowsPerChunk} {
+		valid := TableChunkerParam{RowsPerChunk: good}
+		if err := valid.Validate(); err != nil {
+			t.Errorf("RowsPerChunk=%d: unexpected Validate error: %v", good, err)
+		}
+	}
+
+	for _, bad := range []int{0, -1, MaxTableChunkerRowsPerChunk + 1} {
+		invalid := TableChunkerParam{RowsPerChunk: bad}
+		if err := invalid.Validate(); err == nil {
+			t.Errorf("RowsPerChunk=%d: expected Validate error", bad)
+		}
 	}
 }
 
@@ -382,88 +432,18 @@ func TestHierarchyTitleChunkerParamAlias(t *testing.T) {
 // Tokenizer
 // ---------------------------------------------------------------------------
 
-func TestTokenizerFromUpstreamValidate(t *testing.T) {
-	// output_format=chunks with nil Chunks is valid.
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatChunks}).Validate(); err != nil {
-		t.Fatalf("output_format=chunks should be valid, got %v", err)
-	}
-	// output_format=Markdown with no MarkdownResult -> error.
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatMarkdown}).Validate(); err == nil {
-		t.Fatal("expected error for markdown without payload")
-	}
-	// output_format=Markdown with payload -> OK.
-	md := "# title"
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatMarkdown, MarkdownResult: &md}).Validate(); err != nil {
-		t.Fatalf("markdown with payload should be valid, got %v", err)
-	}
-	// output_format=text without payload -> error.
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatText}).Validate(); err == nil {
-		t.Fatal("expected error for text without payload")
-	}
-	txt := "hello"
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatText, TextResult: &txt}).Validate(); err != nil {
-		t.Fatalf("text with payload should be valid, got %v", err)
-	}
-	// output_format=html without payload -> error.
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatHTML}).Validate(); err == nil {
-		t.Fatal("expected error for html without payload")
-	}
-	html := "<p>x</p>"
-	if err := (&TokenizerFromUpstream{OutputFormat: PayloadFormatHTML, HTMLResult: &html}).Validate(); err != nil {
-		t.Fatalf("html with payload should be valid, got %v", err)
-	}
-	// Empty output_format with neither JSON nor Chunks -> error.
-	if err := (&TokenizerFromUpstream{}).Validate(); err == nil {
-		t.Fatal("expected error when no output_format and no payload")
-	}
-	// Empty output_format with JSONResult -> OK.
-	if err := (&TokenizerFromUpstream{JSONResult: []ChunkDoc{{Text: "x"}}}).Validate(); err != nil {
-		t.Fatalf("empty output_format with JSONResult should be valid, got %v", err)
-	}
-	// Empty output_format with Chunks -> OK.
-	if err := (&TokenizerFromUpstream{Chunks: []ChunkDoc{{Text: "x"}}}).Validate(); err != nil {
-		t.Fatalf("empty output_format with Chunks should be valid, got %v", err)
-	}
-}
-
 func TestTokenizerFromUpstreamJSONRoundTrip(t *testing.T) {
-	md := "# title"
-	txt := "body"
-	html := "<p>x</p>"
 	original := TokenizerFromUpstream{
-		Name:           "doc.pdf",
-		OutputFormat:   PayloadFormatChunks,
-		Chunks:         []ChunkDoc{{Text: "alpha"}},
-		MarkdownResult: &md,
-		TextResult:     &txt,
-		HTMLResult:     &html,
+		Name:   "doc.pdf",
+		Chunks: []ChunkDoc{{Text: "alpha"}},
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !strings.Contains(string(data), `"output_format":"chunks"`) {
-		t.Errorf("expected output_format in JSON, got %s", data)
-	}
-	// All *Result fields have omitempty. Non-zero values round-trip;
-	// confirm at least one of them is in the payload.
-	if !strings.Contains(string(data), `"markdown":"# title"`) {
-		t.Errorf("expected markdown alias in JSON, got %s", data)
-	}
 	var decoded TokenizerFromUpstream
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
-	}
-	if decoded.MarkdownResult == nil || *decoded.MarkdownResult != "# title" {
-		t.Errorf("markdown round-trip mismatch: got %v", decoded.MarkdownResult)
-	}
-	// Re-marshal the decoded and confirm we can read Markdown back.
-	data2, err := json.Marshal(decoded)
-	if err != nil {
-		t.Fatalf("re-marshal: %v", err)
-	}
-	if !strings.Contains(string(data2), `"markdown":"# title"`) {
-		t.Errorf("expected markdown alias after re-marshal, got %s", data2)
 	}
 }
 
@@ -501,7 +481,6 @@ func TestTokenizerParamValidate(t *testing.T) {
 func TestTokenizerOutputsJSONRoundTrip(t *testing.T) {
 	tokens := 256
 	original := TokenizerOutputs{
-		OutputFormat:              PayloadFormatChunks,
 		Chunks:                    []ChunkDoc{{Text: "alpha"}},
 		EmbeddingTokenConsumption: &tokens,
 	}
@@ -566,22 +545,15 @@ func TestExtractorFromUpstreamJSONRoundTrip(t *testing.T) {
 
 func TestExtractorOutputsJSONRoundTrip(t *testing.T) {
 	original := ExtractorOutputs{
-		OutputFormat: "chunks",
-		Chunks:       []map[string]any{{"summary": "x"}},
+		Chunks: []map[string]any{{"summary": "x"}},
 	}
 	data, err := json.Marshal(original)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !strings.Contains(string(data), `"output_format":"chunks"`) {
-		t.Errorf("expected output_format in JSON, got %s", data)
-	}
 	var decoded ExtractorOutputs
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
-	}
-	if decoded.OutputFormat != "chunks" {
-		t.Errorf("OutputFormat round-trip mismatch: got %q", decoded.OutputFormat)
 	}
 }
 
@@ -619,4 +591,67 @@ func TestContextualTextConcatenatesMediaContext(t *testing.T) {
 // helpers
 // ---------------------------------------------------------------------------
 
-func ptrString(s string) *string { return &s }
+func TestFlattenLegacyParserSetups(t *testing.T) {
+	cases := []struct {
+		name   string
+		params map[string]any
+		want   map[string]any
+	}{
+		{
+			name: "nested setups lifted",
+			params: map[string]any{
+				"outputs": map[string]any{"html": map[string]any{"type": "string"}},
+				"setups": map[string]any{
+					"pdf": map[string]any{"parse_method": "vision"},
+				},
+			},
+			want: map[string]any{
+				"outputs": map[string]any{"html": map[string]any{"type": "string"}},
+				"pdf":     map[string]any{"parse_method": "vision"},
+			},
+		},
+		{
+			name: "flat params unchanged",
+			params: map[string]any{
+				"pdf": map[string]any{"parse_method": "deepdoc"},
+			},
+			want: map[string]any{
+				"pdf": map[string]any{"parse_method": "deepdoc"},
+			},
+		},
+		{
+			name: "empty setups map removed",
+			params: map[string]any{
+				"setups": map[string]any{},
+			},
+			want: map[string]any{},
+		},
+		{
+			name: "same family field-merged with top-level winning",
+			params: map[string]any{
+				"pdf":    map[string]any{"lang": "English"},
+				"setups": map[string]any{"pdf": map[string]any{"parse_method": "vision", "lang": "Chinese"}},
+			},
+			want: map[string]any{
+				"pdf": map[string]any{"parse_method": "vision", "lang": "English"},
+			},
+		},
+		{
+			name: "non-map setups value left alone",
+			params: map[string]any{
+				"setups": "bogus",
+			},
+			want: map[string]any{
+				"setups": "bogus",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FlattenLegacyParserSetups(tc.params)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("FlattenLegacyParserSetups() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

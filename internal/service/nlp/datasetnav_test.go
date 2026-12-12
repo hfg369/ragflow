@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 
+	"ragflow/internal/common"
 	"ragflow/internal/engine/types"
 	"ragflow/internal/service/nav"
 
@@ -21,15 +23,34 @@ import (
 type memNavEngine struct {
 	rows   []map[string]interface{}
 	nextID int
+
+	// honorLexical turns a MatchTextExpr from a no-op into a naive "every
+	// whitespace token appears in the row" check over content_ltks /
+	// content_sm_ltks / name. The search-forest tests need it to tell a document
+	// whose SUMMARY matched from one whose CHAPTER matched; the rest of the suite
+	// leaves it off so a keyword search is row-shape filtering only.
+	honorLexical bool
+
+	// searches records every SearchRequest so a test can pin the request shape
+	// (e.g. that nav reads opt out of the retrieval-only available_int=1 default).
+	searches []*types.SearchRequest
 }
 
 func newMemNavEngine() *memNavEngine { return &memNavEngine{} }
 
-func (m *memNavEngine) InsertChunks(_ context.Context, chunks []map[string]interface{}, _ string, datasetID string) ([]string, error) {
+func (m *memNavEngine) InsertChunks(_ context.Context, chunks []map[string]interface{}, _ string, datasetID string, _ string) ([]string, error) {
 	ids := make([]string, 0, len(chunks))
 	for _, c := range chunks {
-		m.nextID++
-		id := "nav" + strconvItoa(m.nextID)
+		// A caller-provided row id is kept, exactly as the real engines do it
+		// (elasticsearch: chunk["id"] becomes the document id; infinity: the id
+		// column is written verbatim). Nav addresses its cluster rows by the
+		// deterministic id they were written with, so generating a fresh one here
+		// would make every update/delete miss.
+		id, _ := c["id"].(string)
+		if id == "" {
+			m.nextID++
+			id = "nav" + strconvItoa(m.nextID)
+		}
 		cp := make(map[string]interface{}, len(c)+2)
 		for k, v := range c {
 			cp[k] = v
@@ -68,6 +89,7 @@ func (m *memNavEngine) DeleteChunks(_ context.Context, cond map[string]interface
 }
 
 func (m *memNavEngine) Search(_ context.Context, req *types.SearchRequest) (*types.SearchResult, error) {
+	m.searches = append(m.searches, req)
 	var matched []map[string]interface{}
 	// This engine implements the DENSE leg only. A lexical match expression is
 	// deliberately a no-op rather than a dense one: treating a text expression
@@ -75,14 +97,20 @@ func (m *memNavEngine) Search(_ context.Context, req *types.SearchRequest) (*typ
 	// keyword search would look broken in tests.
 	hasDense := false
 	var queryVec []float64
+	lexical := ""
 	if len(req.MatchExprs) > 0 {
 		if de, ok := req.MatchExprs[0].(*types.MatchDenseExpr); ok {
 			hasDense = true
 			queryVec = de.EmbeddingData
+		} else if mt, ok := req.MatchExprs[0].(*types.MatchTextExpr); ok && m.honorLexical {
+			lexical = mt.MatchingText
 		}
 	}
 	for _, r := range m.rows {
 		if !matchNavRow(r, req.Filter) {
+			continue
+		}
+		if lexical != "" && !memLexicalMatch(r, lexical) {
 			continue
 		}
 		if hasDense {
@@ -121,7 +149,7 @@ func (m *memNavEngine) Close() error               { return nil }
 func (m *memNavEngine) Ping(context.Context) error { return nil }
 func (m *memNavEngine) GetType() string            { return "mem" }
 func (m *memNavEngine) SupportsPageRank() bool     { return false }
-func (m *memNavEngine) CreateChunkStore(context.Context, string, string, int, string) error {
+func (m *memNavEngine) CreateChunkStore(context.Context, string, string, int, string, string) error {
 	return nil
 }
 func (m *memNavEngine) GetChunk(context.Context, string, string, []string) (interface{}, error) {
@@ -163,7 +191,7 @@ func (m *memNavEngine) GetAggregation([]map[string]interface{}, string) []map[st
 func (m *memNavEngine) GetHighlight([]map[string]interface{}, []string, string) map[string]string {
 	return nil
 }
-func (m *memNavEngine) RunSQL(context.Context, string, string, []string, string) ([]map[string]interface{}, error) {
+func (m *memNavEngine) RunSQL(context.Context, string, string) ([]map[string]interface{}, error) {
 	return nil, nil
 }
 func (m *memNavEngine) GetChunkIDs([]map[string]interface{}) []string { return nil }
@@ -174,6 +202,8 @@ func (m *memNavEngine) GetScores(map[string]interface{}) map[string]float64 { re
 func (m *memNavEngine) FilterDocIdsByMetaPushdown(context.Context, *gorm.DB, []string, []map[string]interface{}, string) []string {
 	return nil
 }
+
+const navCompileKwd = "dataset_nav"
 
 // matchNavRow mirrors dataset_nav._matches_condition (dataset_nav.py:598-608):
 // every field must have one of the row's values equal to one of the condition's
@@ -230,6 +260,24 @@ func navValueList(v interface{}) ([]interface{}, bool) {
 	}
 }
 
+// memLexicalMatch is the double's stand-in for a BM25 leg: every whitespace
+// token of the query must appear in one of the row's indexed text columns. It is
+// deliberately crude — the row-shape and forest-assembly logic under test must
+// not depend on real scoring.
+func memLexicalMatch(row map[string]interface{}, query string) bool {
+	text := ""
+	for _, field := range []string{"content_ltks", "content_sm_ltks", "name"} {
+		text += " " + common.FirstEngineString(row[field])
+	}
+	text = strings.ToLower(text)
+	for _, token := range strings.Fields(strings.ToLower(query)) {
+		if !strings.Contains(text, token) {
+			return false
+		}
+	}
+	return true
+}
+
 func scoreNavOf(r map[string]interface{}) float64 {
 	switch s := r["_score"].(type) {
 	case float64:
@@ -275,13 +323,9 @@ func (stubNavEmbedder) Encode(_ context.Context, _ string, texts []string) ([][]
 	out := make([][]float32, len(texts))
 	for i, t := range texts {
 		// The ES document index template (mapping.json, the ragflow_*
-		// dynamic_templates) maps q_<dim>_vec to a dense_vector field only for
-		// the standard embedding dimensions 512/768/1024/1536. The integration
-		// test runs NavService.Search as a real knn query against that index,
-		// so the synthetic vector must use one of those dimensions — otherwise
-		// ES dynamically maps q_<dim>_vec as a plain float array and the knn
-		// query fails with "[knn] queries are only supported on [dense_vector]
-		// fields". 1024 is the canonical RAGFlow embedding size.
+		// dynamic_templates) maps any q_<dim>_vec field to dense_vector, so the
+		// synthetic vector may use any dimension. 1024 is the canonical
+		// RAGFlow embedding size.
 		dim := 1024
 		v := make([]float32, dim)
 		for d := 0; d < dim; d++ {
@@ -298,6 +342,56 @@ func newTestNav(eng *memNavEngine) *NavService {
 	return ns
 }
 
+func TestNavServicePageIndexRowsAndCleanup(t *testing.T) {
+	eng := &memNavEngine{}
+	ns := newTestNav(eng)
+	if err := ns.UpsertDoc(t.Context(), nav.UpsertDocInput{TenantID: "t1", KbID: "kb1", DocID: "d1", CompileKind: "page_index", Summary: "Page index summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.rows) != 2 {
+		t.Fatalf("rows = %d, want document and cluster", len(eng.rows))
+	}
+	for _, row := range eng.rows {
+		if row["compile_kwd"] != "page_index" {
+			t.Fatalf("compile_kwd = %v, want page_index", row["compile_kwd"])
+		}
+		wantScope := "doc"
+		if row["type_kwd"] == "nav_cluster" {
+			wantScope = "dataset"
+		}
+		if row["scope_kwd"] != wantScope {
+			t.Fatalf("scope_kwd = %v, want %s for %s", row["scope_kwd"], wantScope, row["type_kwd"])
+		}
+		if row["type_kwd"] == "nav_cluster" {
+			row["compile_kwd"] = "dataset_nav"
+		}
+	}
+	if err := ns.UpsertDoc(t.Context(), nav.UpsertDocInput{TenantID: "t1", KbID: "kb1", DocID: "d2", CompileKind: "page_index", Summary: "Page index summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.rows) != 3 {
+		t.Fatalf("rows = %d, want two documents in one cluster", len(eng.rows))
+	}
+	for _, row := range eng.rows {
+		if row["compile_kwd"] != "page_index" {
+			t.Fatalf("updated compile_kwd = %v, want page_index", row["compile_kwd"])
+		}
+	}
+	hits, err := ns.Search(t.Context(), "t1", "kb1", "Page index", nil, nil, 5)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("Search = %v, %v", hits, err)
+	}
+	if err := ns.RemoveDoc(t.Context(), "t1", "kb1", "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ns.RemoveDoc(t.Context(), "t1", "kb1", "d2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.rows) != 0 {
+		t.Fatalf("rows after RemoveDoc = %d, want 0", len(eng.rows))
+	}
+}
+
 // TestNavService_UpsertDoc_WritesNavRow asserts acceptance #1: after UpsertDoc
 // the row carries both compile_kwd=dataset_nav and available_int=0.
 func TestNavService_UpsertDoc_WritesNavRow(t *testing.T) {
@@ -310,8 +404,8 @@ func TestNavService_UpsertDoc_WritesNavRow(t *testing.T) {
 		t.Fatal("expected at least one nav row")
 	}
 	row := eng.rows[0]
-	if row["compile_kwd"] != "dataset_nav" {
-		t.Errorf("compile_kwd = %v, want dataset_nav", row["compile_kwd"])
+	if row["compile_kwd"] != "tree" {
+		t.Errorf("compile_kwd = %v, want tree", row["compile_kwd"])
 	}
 	if row["available_int"] != 0 {
 		t.Errorf("available_int = %v, want 0", row["available_int"])
@@ -442,7 +536,7 @@ func TestNavService_ListClusters_SearchReturnsPrunedForest(t *testing.T) {
 			"content_with_weight": `{"type":"nav_doc","description":"孤儿概要"}`,
 		},
 	}
-	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1"); err != nil {
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -518,6 +612,326 @@ func TestNavService_ListClusters_SearchReturnsPrunedForest(t *testing.T) {
 	}
 	if clusters[0].Matched {
 		t.Error("a non-search read must not mark nodes as hits")
+	}
+}
+
+// TestNavService_ListClusters_SearchIncludesChapterHits pins the three hit kinds
+// a navigation search can report. A document is a hit when its own nav summary
+// matches ("doc"), when one of its structure-graph chapters matches ("chapter"),
+// or both ("both") — and a chapter hit is how a chapter-only match reaches the
+// tree at all, since only the document has a nav row.
+func TestNavService_ListClusters_SearchIncludesChapterHits(t *testing.T) {
+	eng := newMemNavEngine()
+	eng.honorLexical = true
+	ns := newTestNav(eng)
+	const rootCluster = "苏轼 11111111"
+	rows := []map[string]interface{}{
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavCluster,
+			"title_kwd": rootCluster, "parent_kwd": navRootParent, "depth_int": 0,
+			"doc_count_int": 3, "doc_ids_kwd": []string{"d1", "d2", "d3"},
+			"content_with_weight": `{"type":"nav_cluster","description":"苏轼主题"}`,
+		},
+		// d1: the SUMMARY does not match, one of its chapters does.
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d1", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "苏轼生平", "doc_count_int": 1,
+			"content_ltks": "sushi biography", "content_sm_ltks": "sushi biography",
+			"content_with_weight": `{"type":"nav_doc","description":"苏轼生平"}`,
+		},
+		// d2: the SUMMARY matches AND a chapter matches -> both.
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d2", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "高氏墓志", "doc_count_int": 1,
+			"content_ltks": "gaoshi inscription", "content_sm_ltks": "gaoshi inscription",
+			"content_with_weight": `{"type":"nav_doc","description":"高氏墓志"}`,
+		},
+		// d3: neither the summary nor a chapter matches.
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d3", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "苏轼年谱", "doc_count_int": 1,
+			"content_ltks": "sushi chronology", "content_sm_ltks": "sushi chronology",
+			"content_with_weight": `{"type":"nav_doc","description":"苏轼年谱"}`,
+		},
+		// Doc-level structure chapters: the tree's expandable nodes. name_kwd is
+		// what the search reports back so the tree can mark the matched rows.
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d1", "name_kwd": "高氏去世",
+			"content_ltks": "gaoshi death chapter", "content_sm_ltks": "gaoshi death chapter",
+		},
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d2", "name_kwd": "高氏墓志章节",
+			"content_ltks": "gaoshi inscription chapter", "content_sm_ltks": "gaoshi inscription chapter",
+		},
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d3", "name_kwd": "年谱章节",
+			"content_ltks": "chronology chapter", "content_sm_ltks": "chronology chapter",
+		},
+		// A chapter hit for a document with no nav_doc leaf (d9) must not be
+		// surfaced: the tree has nothing to attach it to.
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d9", "name_kwd": "孤立章节",
+			"content_ltks": "gaoshi orphan", "content_sm_ltks": "gaoshi orphan",
+		},
+		// A dataset-level merged entity row: also a structure entity, but its
+		// doc_id is the dataset, so it is not a chapter of any document.
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "dataset", "doc_id": "kb1", "name_kwd": "合并实体",
+			"content_ltks": "gaoshi merged", "content_sm_ltks": "gaoshi merged",
+		},
+	}
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, total, err := ns.ListClusters(t.Context(), "t1", "kb1", "gaoshi", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDoc := make(map[string]nav.NavNode)
+	clusterMatched := false
+	for _, n := range nodes {
+		if n.Type == "doc" {
+			byDoc[n.DocID] = n
+			continue
+		}
+		if n.Matched {
+			clusterMatched = true
+		}
+	}
+	if clusterMatched {
+		t.Error("a cluster row must stay structure-only, never a hit")
+	}
+	if _, ok := byDoc["d3"]; ok {
+		t.Error("d3 has no matching summary or chapter, must not be a hit")
+	}
+	if _, ok := byDoc["d9"]; ok {
+		t.Error("a chapter hit for a document without a nav_doc leaf must be dropped")
+	}
+	if got := byDoc["d1"]; !got.Matched || got.MatchKind != nav.MatchKindChapter {
+		t.Errorf("d1 = %+v, want matched chapter hit", got)
+	}
+	if got := byDoc["d2"]; !got.Matched || got.MatchKind != nav.MatchKindBoth {
+		t.Errorf("d2 = %+v, want matched both hit", got)
+	}
+	// The hit names the chapter that matched so the tree can mark and keep that
+	// row — the structure response carries no per-entity match flags.
+	if got := byDoc["d1"].MatchedChapters; !reflect.DeepEqual(got, []string{"高氏去世"}) {
+		t.Errorf("d1 matched chapters = %v, want [高氏去世]", got)
+	}
+	if got := byDoc["d2"].MatchedChapters; !reflect.DeepEqual(got, []string{"高氏墓志章节"}) {
+		t.Errorf("d2 matched chapters = %v, want [高氏墓志章节]", got)
+	}
+	// Both hits live in one cluster: the header counts clusters, not documents.
+	if total != 1 {
+		t.Errorf("search total = %d, want 1 (the single cluster the hits landed in)", total)
+	}
+	// The chapter leg must address doc-level entity rows only: the dataset-level
+	// merged row (scope_kwd=dataset) carries the dataset id in doc_id, so it must
+	// be excluded by the filter and never become a hit under doc "kb1".
+	var chapterReq *types.SearchRequest
+	for _, req := range eng.searches {
+		if req.Filter["knowledge_graph_kwd"] != nil {
+			chapterReq = req
+			break
+		}
+	}
+	if chapterReq == nil {
+		t.Fatal("no chapter search was issued")
+	}
+	if got := chapterReq.Filter["scope_kwd"]; !reflect.DeepEqual(got, []string{"doc"}) {
+		t.Errorf("chapter search scope_kwd = %#v, want [doc]", got)
+	}
+	if got := chapterReq.Filter["kb_id"]; !reflect.DeepEqual(got, []string{"kb1"}) {
+		t.Errorf("chapter search kb_id = %#v, want [kb1]", got)
+	}
+}
+
+// TestNavService_ListClusters_SearchReportsEveryMatchedChapter pins that the
+// chapter list a hit carries is not capped per document: the tree marks and keeps
+// every chapter the keywords matched, so every name has to arrive. The query's
+// row budget (chapterRowBudget) is the only bound.
+func TestNavService_ListClusters_SearchReportsEveryMatchedChapter(t *testing.T) {
+	eng := newMemNavEngine()
+	eng.honorLexical = true
+	ns := newTestNav(eng)
+	const rootCluster = "苏轼 11111111"
+	rows := []map[string]interface{}{
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavCluster,
+			"title_kwd": rootCluster, "parent_kwd": navRootParent, "depth_int": 0,
+			"doc_count_int": 1, "doc_ids_kwd": []string{"d1"},
+		},
+		// d1 matches only through its chapters.
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d1", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "苏轼生平", "doc_count_int": 1,
+			"content_ltks": "sushi biography", "content_sm_ltks": "sushi biography",
+		},
+	}
+	for i := 0; i < 25; i++ {
+		rows = append(rows, map[string]interface{}{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d1",
+			"name_kwd":     fmt.Sprintf("gaoshi 章节 %02d", i),
+			"content_ltks": "gaoshi chapter", "content_sm_ltks": "gaoshi chapter",
+		})
+	}
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, _, err := ns.ListClusters(t.Context(), "t1", "kb1", "gaoshi", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hit *nav.NavNode
+	for i := range nodes {
+		if nodes[i].DocID == "d1" {
+			hit = &nodes[i]
+			break
+		}
+	}
+	if hit == nil {
+		t.Fatal("d1 is a chapter hit and must be in the forest")
+	}
+	if got := len(hit.MatchedChapters); got != 25 {
+		t.Errorf("matched chapters = %d, want 25 (no per-document cap)", got)
+	}
+	if hit.MatchedChapters[0] != "gaoshi 章节 00" || hit.MatchedChapters[24] != "gaoshi 章节 24" {
+		t.Errorf("matched chapters = %v, want every chapter in engine order", hit.MatchedChapters)
+	}
+}
+
+// TestNavService_ListClusters_SearchChaptersDisabled pins the document-only
+// fallback (RAGFLOW_NAV_SEARCH_CHAPTERS=0): a chapter match no longer surfaces
+// its document, a summary match still does, and the extra lexical query over the
+// chapter rows is not issued at all — that query is the whole cost the switch
+// exists to avoid.
+func TestNavService_ListClusters_SearchChaptersDisabled(t *testing.T) {
+	eng := newMemNavEngine()
+	eng.honorLexical = true
+	ns := newTestNav(eng)
+	ns.SetSearchChapters(false)
+	const rootCluster = "苏轼 11111111"
+	rows := []map[string]interface{}{
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavCluster,
+			"title_kwd": rootCluster, "parent_kwd": navRootParent, "depth_int": 0,
+			"doc_count_int": 2, "doc_ids_kwd": []string{"d1", "d2"},
+		},
+		// d1 matches only through a chapter, so with the switch off it is not a
+		// hit at all.
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d1", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "苏轼生平", "doc_count_int": 1,
+			"content_ltks": "sushi biography", "content_sm_ltks": "sushi biography",
+		},
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d2", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "高氏墓志", "doc_count_int": 1,
+			"content_ltks": "gaoshi inscription", "content_sm_ltks": "gaoshi inscription",
+		},
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d1",
+			"content_ltks": "gaoshi death chapter", "content_sm_ltks": "gaoshi death chapter",
+		},
+	}
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, total, err := ns.ListClusters(t.Context(), "t1", "kb1", "gaoshi", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byDoc := make(map[string]nav.NavNode)
+	for _, n := range nodes {
+		if n.Type == "doc" {
+			byDoc[n.DocID] = n
+		}
+	}
+	if _, ok := byDoc["d1"]; ok {
+		t.Error("d1 matched only through a chapter, it must not be a hit when chapter search is off")
+	}
+	if got := byDoc["d2"]; !got.Matched || got.MatchKind != nav.MatchKindDoc {
+		t.Errorf("d2 = %+v, want the summary hit", got)
+	}
+	if total != 1 {
+		t.Errorf("search total = %d, want 1", total)
+	}
+	for _, req := range eng.searches {
+		if req.Filter["knowledge_graph_kwd"] != nil {
+			t.Fatal("chapter search was issued although it is disabled")
+		}
+	}
+}
+
+// TestNavService_ListClusters_SearchCapsUnionAtPageSize pins that the two hit
+// legs share ONE page: a search may match documents by their summary AND by
+// their chapters, and returning both sets in full would break the page-size
+// contract the browsing mode honours. Document hits win the page (they keep the
+// engine's ranking); chapter-only hits fill what is left.
+func TestNavService_ListClusters_SearchCapsUnionAtPageSize(t *testing.T) {
+	eng := newMemNavEngine()
+	eng.honorLexical = true
+	ns := newTestNav(eng)
+	const rootCluster = "苏轼 11111111"
+	rows := []map[string]interface{}{
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavCluster,
+			"title_kwd": rootCluster, "parent_kwd": navRootParent, "depth_int": 0,
+			"doc_count_int": 2, "doc_ids_kwd": []string{"d1", "d2"},
+		},
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d1", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "苏轼生平", "doc_count_int": 1,
+			"content_ltks": "sushi biography", "content_sm_ltks": "sushi biography",
+		},
+		{
+			"compile_kwd": navCompileKwd, "type_kwd": nav.TypeNavDoc,
+			"doc_id": "d2", "parent_kwd": rootCluster, "depth_int": 1,
+			"title_kwd": "高氏墓志", "doc_count_int": 1,
+			"content_ltks": "gaoshi inscription", "content_sm_ltks": "gaoshi inscription",
+		},
+		{
+			"compile_kwd": "tree", "type_kwd": "entity", "knowledge_graph_kwd": "entity",
+			"scope_kwd": "doc", "doc_id": "d1",
+			"content_ltks": "gaoshi death chapter", "content_sm_ltks": "gaoshi death chapter",
+		},
+	}
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, total, err := ns.ListClusters(t.Context(), "t1", "kb1", "gaoshi", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var docs []string
+	for _, n := range nodes {
+		if n.Type == "doc" {
+			docs = append(docs, n.DocID)
+		}
+	}
+	if !reflect.DeepEqual(docs, []string{"d2"}) {
+		t.Errorf("doc hits = %v, want [d2]: the summary hit fills the single-page union", docs)
+	}
+	if total != 1 {
+		t.Errorf("search total = %d, want 1", total)
 	}
 }
 
@@ -746,7 +1160,7 @@ func TestNavService_Search_DocScope(t *testing.T) {
 		row(nav.TypeNavCluster, "kb1", "covering d1+d2", []string{"d1", "d2"}, 0.4),
 		row(nav.TypeNavCluster, "kb1", "covering d2 only", []string{"d2"}, 1),
 	}
-	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1"); err != nil {
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
 		t.Fatal(err)
 	}
 	q := make([]float32, dim)
@@ -844,7 +1258,7 @@ func TestNavService_Search_DocScopeBeyondAnyPoolSize(t *testing.T) {
 			"q_4_vec":     vec(0.4),
 		},
 	)
-	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1"); err != nil {
+	if _, err := eng.InsertChunks(t.Context(), rows, "", "kb1", ""); err != nil {
 		t.Fatal(err)
 	}
 	q := make([]float32, dim)
@@ -1042,7 +1456,7 @@ func TestNavService_UpsertDoc_PlacementBySimilarity(t *testing.T) {
 			"doc_count_int": 0, "content_with_weight": `{"type":"nav_cluster","description":"topic"}`,
 			"q_1024_vec": vec,
 		}
-		if _, err := eng.InsertChunks(t.Context(), []map[string]interface{}{row}, "", "kb1"); err != nil {
+		if _, err := eng.InsertChunks(t.Context(), []map[string]interface{}{row}, "", "kb1", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1193,7 +1607,7 @@ func TestNavService_FindBestCluster_DeepestMatchWins(t *testing.T) {
 			"doc_count_int": 0, "content_with_weight": `{"type":"nav_cluster","description":"topic"}`,
 			"q_1024_vec": vec,
 		}
-		if _, err := eng.InsertChunks(t.Context(), []map[string]interface{}{row}, "", "kb1"); err != nil {
+		if _, err := eng.InsertChunks(t.Context(), []map[string]interface{}{row}, "", "kb1", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1329,7 +1743,7 @@ func TestNavService_SummariesByDocIDs_DescriptionLabel(t *testing.T) {
 				"doc_id": "d9", "title_kwd": "出师表全文内容与赏析",
 				"content_with_weight": `{"type":"nav_doc"}`,
 			},
-		}, "", "kb1"); err != nil {
+		}, "", "kb1", ""); err != nil {
 			t.Fatal(err)
 		}
 		got := ns.SummariesByDocIDs(t.Context(), "t1", "kb1", []string{"d9"})
@@ -1348,7 +1762,7 @@ func TestNavService_SummariesByDocIDs_DescriptionLabel(t *testing.T) {
 				"doc_id": rawID, "title_kwd": rawID,
 				"content_with_weight": `{"type":"nav_doc"}`,
 			},
-		}, "", "kb1"); err != nil {
+		}, "", "kb1", ""); err != nil {
 			t.Fatal(err)
 		}
 		got := ns.SummariesByDocIDs(t.Context(), "t1", "kb1", []string{rawID})
@@ -1414,8 +1828,13 @@ func TestNavService_MaybeSplitCluster_SplitsOverfull(t *testing.T) {
 	// Seed the overfull cluster directly: one nav_cluster (parent=root sentinel,
 	// depth 1) carrying 55 nav_doc children.
 	idx := sTestNavIndex(ns)
+	// The seeded rows carry the row ids production writes: nav addresses its
+	// clusters by id (navClusterID, exactly like Python's _nav_cluster_id), so a
+	// fixture without them would leave the locate/update/delete steps matching no
+	// row at all.
 	rows := []map[string]interface{}{
 		{
+			"id":            navClusterID("t1", "kb1", clusterName),
 			"compile_kwd":   navCompileKwd,
 			"available_int": 0,
 			"type_kwd":      "nav_cluster",
@@ -1428,6 +1847,7 @@ func TestNavService_MaybeSplitCluster_SplitsOverfull(t *testing.T) {
 	}
 	for i := 0; i < 55; i++ {
 		rows = append(rows, map[string]interface{}{
+			"id":            navDocID("t1", "kb1", fmt.Sprintf("d%02d", i)),
 			"compile_kwd":   navCompileKwd,
 			"available_int": 0,
 			"type_kwd":      "nav_doc",
@@ -1438,7 +1858,7 @@ func TestNavService_MaybeSplitCluster_SplitsOverfull(t *testing.T) {
 			"doc_count_int": 1,
 		})
 	}
-	if _, err := eng.InsertChunks(t.Context(), rows, idx, "kb1"); err != nil {
+	if _, err := eng.InsertChunks(t.Context(), rows, idx, "kb1", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := ns.maybeSplitCluster(t.Context(), "t1", "kb1", clusterName, ""); err != nil {
@@ -1694,4 +2114,238 @@ func intValAny(v any) int {
 		return int(n)
 	}
 	return 0
+}
+
+// TestNavService_ReadsIncludeUnavailableRows pins that nav reads opt out of the
+// retrieval-only available_int=1 default Infinity applies to every MATCH query:
+// nav rows carry available_int=0, so without it the cluster descent and navScan
+// would see an empty tree. ES never filters available_int.
+func TestNavService_ReadsIncludeUnavailableRows(t *testing.T) {
+	eng := newMemNavEngine()
+	ns := newTestNav(eng)
+	if err := ns.UpsertDoc(t.Context(), navUpsertInput("t1", "kb1", "d1", "aaa")); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.rows) == 0 {
+		t.Fatal("UpsertDoc wrote no nav row")
+	}
+	if v := eng.rows[0]["available_int"]; v != 0 {
+		t.Fatalf("nav row available_int = %#v, want 0", v)
+	}
+
+	if _, _, err := ns.ListClusters(t.Context(), "t1", "kb1", "", 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.searches) == 0 {
+		t.Fatal("ListClusters issued no search")
+	}
+	for i, req := range eng.searches {
+		if !req.IncludeUnavailable {
+			t.Errorf("search %d did not opt out of the available_int=1 default (SelectFields=%#v)", i, req.SelectFields)
+		}
+	}
+}
+
+// TestNavService_MultiTokenClusterUpdatesByRowID pins the write path for a
+// cluster whose label is multi-token and whose title_kwd is empty. Such a row is
+// addressable only by its deterministic row id: a name filter on Infinity matched
+// nothing, so the membership/count update and the cleanup lookup silently
+// no-op'd.
+func TestNavService_MultiTokenClusterUpdatesByRowID(t *testing.T) {
+	const clusterName = "Imperial Memorial and Governance Advice 59cbfbef"
+	clusterRowID := navClusterID("t1", "kb1", clusterName)
+
+	eng := newMemNavEngine()
+	eng.rows = append(eng.rows,
+		map[string]interface{}{
+			"id":    clusterRowID,
+			"kb_id": "kb1", "compile_kwd": navCompileKwd, "type_kwd": "nav_cluster",
+			"available_int": 0,
+			// The legacy Infinity layout: the label only reached docnm.
+			"title_kwd": "", "docnm_kwd": clusterName,
+			"parent_kwd": navRootParent, "depth_int": 1,
+			"doc_count_int": 2, "doc_ids_kwd": []string{"d1", "d2"},
+			"content_with_weight": `{"description":"two memorials"}`,
+		},
+		map[string]interface{}{
+			"id":    navDocID("t1", "kb1", "d1"),
+			"kb_id": "kb1", "compile_kwd": navCompileKwd, "type_kwd": "nav_doc",
+			"available_int": 0, "title_kwd": "memorial of d1",
+			"parent_kwd": clusterName, "depth_int": 2,
+			"doc_id": "d1", "doc_count_int": 1,
+		})
+	ns := newTestNav(eng)
+
+	// The read side must answer the stored key so the frontend can expand it.
+	clusters, _, err := ns.ListClusters(context.Background(), "t1", "kb1", "", 0, 10)
+	if err != nil {
+		t.Fatalf("ListClusters: %v", err)
+	}
+	if len(clusters) != 1 || clusters[0].Name != clusterName {
+		t.Fatalf("clusters = %#v, want the stored key %q", clusters, clusterName)
+	}
+
+	if err := ns.RemoveDoc(context.Background(), "t1", "kb1", "d1"); err != nil {
+		t.Fatalf("RemoveDoc: %v", err)
+	}
+
+	row := navRowByID(eng, clusterRowID)
+	if row == nil {
+		t.Fatal("cluster row vanished")
+	}
+	if got := intValAny(row["doc_count_int"]); got != 1 {
+		t.Errorf("cluster doc_count_int = %d, want 1 (the update must reach a row whose title_kwd is empty)", got)
+	}
+	if ids := firstStringSlice(row["doc_ids_kwd"]); len(ids) != 1 || ids[0] != "d2" {
+		t.Errorf("cluster doc_ids_kwd = %v, want [d2]", ids)
+	}
+}
+
+// TestNavService_MaybeSplitClusterRefusesUnidentifiableChild pins the guard that
+// dropping blank keyword values made necessary: a child with neither a row id nor
+// a document id must abort the split. Falling back to a label would leave a
+// type-only condition, and with the blank label dropped before rendering that
+// condition reparents every row of that type in the dataset instead of failing.
+func TestNavService_MaybeSplitClusterRefusesUnidentifiableChild(t *testing.T) {
+	const clusterName = "overfull_no_ids"
+	eng := newMemNavEngine()
+	eng.rows = append(eng.rows, map[string]interface{}{
+		"id": navClusterID("t1", "kb1", clusterName), "kb_id": "kb1",
+		"compile_kwd": navCompileKwd, "type_kwd": "nav_cluster",
+		"title_kwd": clusterName, "docnm_kwd": clusterName,
+		"parent_kwd": navRootParent, "depth_int": 1,
+		"doc_count_int": navMaxDocsPerCluster + 1, "doc_ids_kwd": []string{},
+	})
+	// Directly seeded (not via InsertChunks) so they carry NO row id, and no
+	// doc_id either: every fallback the rehome could use is unavailable.
+	for i := 0; i <= navMaxDocsPerCluster; i++ {
+		eng.rows = append(eng.rows, map[string]interface{}{
+			"kb_id": "kb1", "compile_kwd": navCompileKwd, "type_kwd": "nav_doc",
+			"title_kwd": fmt.Sprintf("kid %02d", i), "parent_kwd": clusterName,
+			"depth_int": 2, "doc_count_int": 1,
+		})
+	}
+	ns := newTestNav(eng)
+
+	if err := ns.maybeSplitCluster(context.Background(), "t1", "kb1", clusterName, ""); err == nil {
+		t.Fatal("a child without a row id or document id must abort the split")
+	}
+	// Nothing may be reparented, and the original cluster must still be there.
+	reparented := 0
+	originalPresent := false
+	for _, row := range eng.rows {
+		if row["type_kwd"] == "nav_cluster" && row["title_kwd"] == clusterName {
+			originalPresent = true
+		}
+		if p, _ := row["parent_kwd"].(string); strings.HasSuffix(p, ":A") || strings.HasSuffix(p, ":B") {
+			reparented++
+		}
+	}
+	if reparented != 0 {
+		t.Errorf("%d rows were reparented by a type-only condition", reparented)
+	}
+	if !originalPresent {
+		t.Error("the original cluster must not be deleted when the split aborts")
+	}
+}
+
+// TestNavService_MaybeSplitClusterValidatesEveryChildFirst pins the pre-pass: an
+// unaddressable child anywhere in the list must stop the split before the first
+// write. The rehome points children at splitA/splitB, whose rows are inserted
+// only after the original cluster is deleted, so aborting mid-loop would leave
+// the already-moved children hanging off a name no query can reach.
+func TestNavService_MaybeSplitClusterValidatesEveryChildFirst(t *testing.T) {
+	const clusterName = "overfull_second_child_broken"
+	eng := newMemNavEngine()
+	eng.rows = append(eng.rows, map[string]interface{}{
+		"id": navClusterID("t1", "kb1", clusterName), "kb_id": "kb1",
+		"compile_kwd": navCompileKwd, "type_kwd": "nav_cluster",
+		"title_kwd": clusterName, "docnm_kwd": clusterName,
+		"parent_kwd": navRootParent, "depth_int": 1,
+		"doc_count_int": navMaxDocsPerCluster + 1, "doc_ids_kwd": []string{},
+	})
+	// The first child IS addressable, so a loop that validated lazily would have
+	// reparented it before reaching the broken child below.
+	eng.rows = append(eng.rows, map[string]interface{}{
+		"id": navDocID("t1", "kb1", "d0"), "kb_id": "kb1", "compile_kwd": navCompileKwd,
+		"type_kwd": "nav_doc", "title_kwd": "good child", "doc_id": "d0",
+		"parent_kwd": clusterName, "depth_int": 2, "doc_count_int": 1,
+	})
+	for i := 1; i <= navMaxDocsPerCluster; i++ {
+		eng.rows = append(eng.rows, map[string]interface{}{
+			"kb_id": "kb1", "compile_kwd": navCompileKwd, "type_kwd": "nav_doc",
+			"title_kwd": fmt.Sprintf("broken %02d", i), "parent_kwd": clusterName,
+			"depth_int": 2, "doc_count_int": 1,
+		})
+	}
+	ns := newTestNav(eng)
+
+	if err := ns.maybeSplitCluster(context.Background(), "t1", "kb1", clusterName, ""); err == nil {
+		t.Fatal("an unaddressable child must abort the split")
+	}
+	for _, row := range eng.rows {
+		if p, _ := row["parent_kwd"].(string); strings.HasSuffix(p, ":A") || strings.HasSuffix(p, ":B") {
+			t.Fatalf("row %v was reparented before every child had been validated", row["id"])
+		}
+	}
+	if navRowByID(eng, navClusterID("t1", "kb1", clusterName)) == nil {
+		t.Error("the original cluster must not be deleted when the split aborts")
+	}
+}
+
+// navRowByID returns the stored row with the given id, or nil.
+func navRowByID(eng *memNavEngine, id string) map[string]interface{} {
+	for _, r := range eng.rows {
+		if s, _ := r["id"].(string); s == id {
+			return r
+		}
+	}
+	return nil
+}
+
+// TestNavService_LabelsFallBackToDocnm pins the label read for rows persisted
+// before Infinity kept title_kwd as its own column (the label reached docnm
+// only). The name must be the STORED key, not a display fallback: the frontend
+// looks children up with it, so a description-derived name left the tree flat.
+func TestNavService_LabelsFallBackToDocnm(t *testing.T) {
+	const clusterName = "忠臣进谏与托孤遗志 27577543"
+	eng := newMemNavEngine()
+	eng.rows = append(eng.rows,
+		map[string]interface{}{
+			"id": "dataset_nav_cluster_1", "compile_kwd": navCompileKwd, "type_kwd": "nav_cluster",
+			"kb_id": "kb1", "available_int": 0, "title_kwd": "", "docnm_kwd": clusterName,
+			"parent_kwd": "root", "depth_int": 0, "doc_count_int": 1, "doc_ids_kwd": []string{"d1"},
+		},
+		map[string]interface{}{
+			"id": "dataset_nav_doc_1", "compile_kwd": navCompileKwd, "type_kwd": "nav_doc",
+			"kb_id": "kb1", "available_int": 0, "title_kwd": "", "docnm_kwd": "出师表中的忠诚与北伐决心",
+			"parent_kwd": clusterName, "depth_int": 1, "doc_count_int": 1, "doc_id": "d1",
+		})
+	ns := newTestNav(eng)
+
+	clusters, _, err := ns.ListClusters(context.Background(), "t1", "kb1", "", 0, 10)
+	if err != nil {
+		t.Fatalf("ListClusters: %v", err)
+	}
+	if len(clusters) != 1 {
+		t.Fatalf("clusters = %#v, want exactly one root cluster", clusters)
+	}
+	if clusters[0].Name != clusterName {
+		t.Fatalf("cluster name = %q, want the stored key %q", clusters[0].Name, clusterName)
+	}
+	if !clusters[0].HasChildren {
+		t.Error("cluster must expose has_children so the frontend can expand it")
+	}
+
+	// The frontend expands with the name it was given.
+	children, _, err := ns.ListChildren(context.Background(), "t1", "kb1", clusters[0].Name, "", 0, 10)
+	if err != nil {
+		t.Fatalf("ListChildren: %v", err)
+	}
+	if len(children) != 1 {
+		t.Fatalf("children = %#v, want the doc leaf", children)
+	}
+	if children[0].Name != "出师表中的忠诚与北伐决心" || children[0].DocID != "d1" {
+		t.Fatalf("child = %#v, want the doc leaf labelled from docnm_kwd", children[0])
+	}
 }

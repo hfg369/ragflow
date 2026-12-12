@@ -3,7 +3,7 @@ export interface ITestRetrievalRequestBody {
   page_size: number;
   rerank_candidates_count: number;
   similarity_threshold: number;
-  vector_similarity_weight: number;
+  keywords_similarity_weight: number;
   rerank_id?: string;
   use_kg?: boolean;
   highlight?: boolean;
@@ -30,9 +30,8 @@ export interface IFetchKnowledgeListRequestParams {
   page_size?: number;
   keywords?: string;
   owner_ids?: string[];
+  access_user_id?: string;
   parser_id?: string;
-  // Viewing a shared canvas: fetch the canvas owner's datasets instead.
-  tenant_id?: string;
 }
 
 export interface IFetchDocumentListRequestBody {

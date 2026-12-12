@@ -51,8 +51,8 @@ def streaming_api():
             message = {"data": {"answer": "hello", "id": "message-1"}} if is_chat else {"event": "message", "message_id": "message-1", "data": {"content": "hello"}}
             scenario = payload.get("question") or payload.get("query")
 
-            if scenario == "malformed":
-                message = {"data": {}} if is_chat else {"event": "message", "message_id": "message-1"}
+            if scenario == "api-error":
+                message = {"code": 100, "message": "fixture API error"}
             events = [message]
             if scenario == "terminated" and is_chat:
                 events.append({"data": True})
@@ -61,7 +61,7 @@ def streaming_api():
             if scenario == "terminated" and not is_chat:
                 body += "data:[DONE]\n\n"
             body = body.encode()
-            if scenario in {"early-close", "terminated", "malformed"}:
+            if scenario in {"early-close", "terminated", "api-error"}:
                 body += b":" + b"x" * 2048 + b"\n\n"
 
             self.send_response(200)
@@ -114,13 +114,13 @@ def test_stream_terminator_closes_response_before_eof(streaming_api, session_typ
 
 
 @pytest.mark.parametrize("session_type", ["chat", "agent"])
-def test_stream_parsing_error_closes_response(streaming_api, session_type):
-    """Release the response if a protocol message cannot be structured."""
+def test_stream_api_error_closes_response(streaming_api, session_type):
+    """Release the response when the API returns an error event."""
     rag, state = streaming_api
     session = Session(rag, {"id": "session-1", f"{session_type}_id": f"{session_type}-1"})
 
-    with pytest.raises(KeyError):
-        list(session.ask("malformed", stream=True))
+    with pytest.raises(Exception, match="fixture API error"):
+        list(session.ask("api-error", stream=True))
 
     assert state["responses"][0].raw.closed
 

@@ -35,11 +35,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// ErrCodeExecSandboxMissing is returned when no sandbox client is
-// registered. The Python sandbox itself is kept as-is (the Go
-// side never reimplemented the sandbox). When a client is
-// registered via SetSandboxClient at boot, the tool dispatches
-// the execution.
+// ErrCodeExecSandboxMissing is returned when no sandbox client is registered.
 var ErrCodeExecSandboxMissing = errors.New(
 	"CodeExec sandbox client not registered — call SetSandboxClient at boot",
 )
@@ -60,11 +56,11 @@ const codeExecToolDescription = "This tool has a sandbox that can execute code w
 // tool accepts "lang" + "script"; we also accept "code" as a
 // synonym since some DSLs and tests use that spelling.
 type codeExecArgs struct {
-	Language string         `json:"language,omitempty"`
-	Lang     string         `json:"lang,omitempty"`
-	Script   string         `json:"script,omitempty"`
-	Code     string         `json:"code,omitempty"`
-	Args     map[string]any `json:"arguments,omitempty"`
+	Language string         `json:"language,omitempty" schema:"-"`
+	Lang     string         `json:"lang,omitempty" doc:"The programming language of this piece of code." enum:"python,javascript" required:"true"`
+	Script   string         `json:"script,omitempty" doc:"A piece of code in the correct format. It must define main(...)." required:"true"`
+	Code     string         `json:"code,omitempty" schema:"-"`
+	Args     map[string]any `json:"arguments,omitempty" schema:"-"`
 	// Timeout is the per-execution wall-clock budget in seconds. 0
 	// (the default) defers to the sandbox provider's own default
 	// (typically 30s). Mirrors Python's
@@ -72,7 +68,7 @@ type codeExecArgs struct {
 	// but the value flows per-call rather than per-process, which
 	// lets the model dial up/down for known-fast vs. known-slow
 	// scripts.
-	Timeout int `json:"timeout,omitempty"`
+	Timeout int `json:"timeout,omitempty" schema:"-"`
 }
 
 // codeExecResult is the JSON envelope returned to the model. The output
@@ -93,9 +89,7 @@ type codeExecResult struct {
 	Attachments []map[string]any `json:"attachments,omitempty"`
 }
 
-// CodeExecTool is the  for the CodeExec tool
-// ( . It validates language +
-// non-empty code and returns a structured "not-yet-wired" error.
+// CodeExecTool validates input and dispatches execution to the sandbox client.
 type CodeExecTool struct{}
 
 // NewCodeExecTool returns a CodeExecTool implementing eino's
@@ -107,23 +101,7 @@ func NewCodeExecTool() *CodeExecTool {
 // Info returns the tool's metadata for the chat model. The schema mirrors
 // the Python CodeExecParam ToolMeta (plan, field alignment).
 func (c *CodeExecTool) Info(_ context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{
-		Name: codeExecToolName,
-		Desc: codeExecToolDescription,
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"lang": {
-				Type:     schema.String,
-				Desc:     "The programming language of this piece of code.",
-				Enum:     []string{"python", "javascript"},
-				Required: true,
-			},
-			"script": {
-				Type:     schema.String,
-				Desc:     "A piece of code in the correct format. It must define main(...).",
-				Required: true,
-			},
-		}),
-	}, nil
+	return BuildToolInfo(codeExecToolName, codeExecToolDescription, codeExecArgs{})
 }
 
 // InvokableRun validates the inputs and dispatches to the
@@ -223,6 +201,7 @@ func codeExecResultJSON(ctx context.Context, r *SandboxResponse) (string, error)
 	}
 	if strings.TrimSpace(r.Stderr) != "" &&
 		!hasStructuredResult &&
+		r.Returned == "" &&
 		len(out.Artifacts) == 0 &&
 		strings.TrimSpace(r.Stdout) == "" {
 		out.Error = r.Stderr
@@ -231,8 +210,8 @@ func codeExecResultJSON(ctx context.Context, r *SandboxResponse) (string, error)
 			fmt.Fprintln(os.Stderr, "code_exec: falling back to stdout deserialization because no structured result metadata was provided")
 		}
 		out.RawResult = NormalizeCodeExecOutputValue(resolvedValue)
-		out.ActualType = InferCodeExecActualType(out.RawResult)
-		out.Content = RenderCodeExecCanonicalContent(out.RawResult)
+		out.ActualType = inferCodeExecActualType(out.RawResult)
+		out.Content = renderCodeExecCanonicalContent(out.RawResult)
 	}
 	common.Debug("CodeExec tool",
 		zap.Any("structured_result", r.StructuredResult),
@@ -384,6 +363,9 @@ func resolveCodeExecResultValue(r *SandboxResponse) (any, bool) {
 		if present, _ := r.StructuredResult["present"].(bool); present {
 			return r.StructuredResult["value"], false
 		}
+	}
+	if r != nil && r.Returned != "" {
+		return r.Returned, false
 	}
 	return deserializeCodeExecStdout(r.Stdout), true
 }
